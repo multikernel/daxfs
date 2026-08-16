@@ -56,6 +56,9 @@ static void daxfs_refresh_isize(struct inode *inode, struct daxfs_info *info)
  * If data comes from pcache, the slot is pinned (refcount incremented).
  * Caller MUST call daxfs_pcache_put_page(info, *pinned_slot) when done.
  * pinned_slot is set to -1 when data does not come from pcache.
+ *
+ * Returns NULL for a hole and ERR_PTR when the data exists but cannot be
+ * read: a hole reads as zeros, a failure must not.
  */
 /*
  * Look up an overlay page, checking the per-inode DRAM cache first.
@@ -133,7 +136,7 @@ void *daxfs_base_file_data(struct daxfs_info *info,
 
 		page = daxfs_pcache_get_page(info, ino, pgoff, pinned_slot);
 		if (IS_ERR(page))
-			return NULL;
+			return ERR_CAST(page);
 		intra = pcache_off & (PAGE_SIZE - 1);
 		if (out_len)
 			*out_len = min(len, (size_t)(PAGE_SIZE - intra));
@@ -150,7 +153,7 @@ void *daxfs_base_file_data(struct daxfs_info *info,
 			  data_offset + pos;
 
 		if (off >= info->size)
-			return NULL;
+			return ERR_PTR(-EIO);
 		if (len > info->size - off)
 			len = info->size - off;
 		if (out_len)
@@ -164,15 +167,6 @@ void *daxfs_base_file_data(struct daxfs_info *info,
  * Read operations
  * ============================================================================
  */
-
-/* Called after the overlay had no page at @pos */
-static bool daxfs_is_hole(struct daxfs_info *info, struct inode *inode,
-			  loff_t pos)
-{
-	if (!info->base_inodes || !daxfs_valid_base_ino(info, inode->i_ino))
-		return true;
-	return pos >= le64_to_cpu(info->base_inodes[inode->i_ino - 1].size);
-}
 
 static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
@@ -255,7 +249,9 @@ static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 
 		src = daxfs_base_file_data(info, inode, pos, count,
 					   &chunk, &pcslot);
-		if (!src && daxfs_is_hole(info, inode, pos)) {
+		if (IS_ERR(src))
+			return total ? total : PTR_ERR(src);
+		if (!src) {
 			size_t zeroed;
 
 			chunk = min(count, PAGE_SIZE - offset_in_page(pos));
@@ -269,12 +265,6 @@ static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 				break;
 			}
 			continue;
-		}
-		if (!src || chunk == 0) {
-			daxfs_pcache_put_page(info, pcslot);
-			if (!total)
-				return -EIO;
-			break;
 		}
 
 		if (daxfs_copy_to_iter(info, src, chunk, to) != chunk) {
@@ -374,6 +364,9 @@ static void daxfs_write_prealloc(struct daxfs_info *info, struct inode *inode,
 			base_data = daxfs_base_file_data(info, inode,
 					(loff_t)pgoff << PAGE_SHIFT,
 					PAGE_SIZE, &base_len, &pcslot);
+			/* Leave it to the per-page path to report the error */
+			if (IS_ERR(base_data))
+				continue;
 			if (base_data && base_len > 0)
 				memcpy(page, base_data,
 				       min(base_len, (size_t)PAGE_SIZE));
@@ -462,6 +455,9 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 					inode,
 					(loff_t)pgoff << PAGE_SHIFT,
 					PAGE_SIZE, &base_len, &pcslot);
+				if (IS_ERR(base_data))
+					return total ? total :
+						PTR_ERR(base_data);
 				if (base_data && base_len > 0)
 					memcpy(page, base_data,
 					       min(base_len, (size_t)PAGE_SIZE));
@@ -665,6 +661,10 @@ static void *daxfs_fault_overlay_page(struct daxfs_info *info,
 			base = daxfs_base_file_data(info, inode,
 						    pos, PAGE_SIZE,
 						    &base_len, &pcslot);
+			if (IS_ERR(base)) {
+				data = NULL;
+				goto out;
+			}
 			daxfs_copy_page(data, base, base_len);
 			daxfs_pcache_put_page(info, pcslot);
 
@@ -675,6 +675,7 @@ static void *daxfs_fault_overlay_page(struct daxfs_info *info,
 					 data, GFP_KERNEL);
 		}
 	}
+out:
 	sb_end_pagefault(inode->i_sb);
 	return data;
 }
@@ -721,6 +722,8 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 
 		data = daxfs_base_file_data(info, inode, pos,
 					    PAGE_SIZE, &len, &pcslot);
+		if (IS_ERR(data))
+			return VM_FAULT_SIGBUS;
 
 		/*
 		 * Page-aligned data: use direct PFN mapping.
@@ -812,6 +815,8 @@ static vm_fault_t daxfs_private_fault(struct vm_fault *vmf)
 		return VM_FAULT_SIGBUS;
 
 	data = daxfs_base_file_data(info, inode, pos, PAGE_SIZE, &len, &pcslot);
+	if (IS_ERR(data))
+		return VM_FAULT_SIGBUS;
 	return daxfs_fault_copy(vmf, info, data, len, pcslot);
 }
 
@@ -878,6 +883,7 @@ static int daxfs_read_folio(struct file *file, struct folio *folio)
 	loff_t end = min_t(loff_t, pos + PAGE_SIZE, i_size_read(inode));
 	void *dst = kmap_local_folio(folio, 0);
 	size_t done = 0;
+	int err = 0;
 
 	while (pos + done < end) {
 		size_t len = 0;
@@ -885,6 +891,10 @@ static int daxfs_read_folio(struct file *file, struct folio *folio)
 		void *src = daxfs_base_file_data(info, inode, pos + done,
 						 end - pos - done, &len, &pcslot);
 
+		if (IS_ERR(src)) {
+			err = PTR_ERR(src);
+			break;
+		}
 		if (src && len)
 			memcpy(dst + done, src, len);
 		daxfs_pcache_put_page(info, pcslot);
@@ -895,9 +905,10 @@ static int daxfs_read_folio(struct file *file, struct folio *folio)
 	memset(dst + done, 0, PAGE_SIZE - done);
 	kunmap_local(dst);
 
-	folio_mark_uptodate(folio);
+	if (!err)
+		folio_mark_uptodate(folio);
 	folio_unlock(folio);
-	return 0;
+	return err;
 }
 
 const struct address_space_operations daxfs_aops = {
