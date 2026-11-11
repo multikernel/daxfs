@@ -8,11 +8,17 @@
  * - Multiple mappings
  * - Truncate with active mappings
  * - Fork with shared mappings
+ * - MAP_PRIVATE page cache sharing and coherency with write()
  *
- * Usage: ./test_mmap <mountpoint>
+ * Usage: ./test_mmap <mountpoint> [base-file]
+ *
+ * base-file names a file of at least one page in the base image of an
+ * image with an overlay; the tests of base image data need it. They
+ * overwrite its first byte.
  */
 
 #define _GNU_SOURCE
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +30,7 @@
 #include <errno.h>
 
 static const char *mountpoint;
+static const char *base_file;
 static int tests_run = 0;
 static int tests_passed = 0;
 
@@ -684,13 +691,205 @@ static void test_mmap_persistence(void)
 	TEST_PASS();
 }
 
+#define PM_PRESENT	(1ULL << 63)
+#define PM_PFN_MASK	((1ULL << 55) - 1)
+#define KPF_LRU		5
+
+/* 0 if the page is not present, or its PFN is hidden (not root) */
+static uint64_t vaddr_pfn(const void *addr)
+{
+	uint64_t entry = 0;
+	int fd = open("/proc/self/pagemap", O_RDONLY);
+
+	if (fd < 0)
+		return 0;
+	if (pread(fd, &entry, sizeof(entry),
+		  (uintptr_t)addr / PAGE_SIZE * sizeof(entry)) != sizeof(entry))
+		entry = 0;
+	close(fd);
+	return (entry & PM_PRESENT) ? entry & PM_PFN_MASK : 0;
+}
+
+static int pfn_on_lru(uint64_t pfn)
+{
+	uint64_t flags = 0;
+	int fd = open("/proc/kpageflags", O_RDONLY);
+
+	if (fd < 0)
+		return -1;
+	if (pread(fd, &flags, sizeof(flags), pfn * sizeof(flags)) != sizeof(flags))
+		flags = 0;
+	close(fd);
+	return !!(flags & (1ULL << KPF_LRU));
+}
+
+/* Compaction first drains the per-CPU batches of pages bound for the LRU */
+static int drain_lru(void)
+{
+	int fd = open("/proc/sys/vm/compact_memory", O_WRONLY);
+	ssize_t ret;
+
+	if (fd < 0)
+		return -1;
+	ret = write(fd, "1", 1);
+	close(fd);
+	return ret == 1 ? 0 : -1;
+}
+
+static int create_filled(const char *path, char c, size_t size)
+{
+	char *buf = malloc(size);
+	int fd;
+
+	if (!buf)
+		return -1;
+	memset(buf, c, size);
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0 && write(fd, buf, size) != (ssize_t)size) {
+		close(fd);
+		fd = -1;
+	}
+	free(buf);
+	return fd;
+}
+
+/*
+ * Test 11: MAP_PRIVATE pages of base image data come from the page cache,
+ * so all mappings share one page that reclaim and migration can move
+ */
+static void test_map_private_page_cache(void)
+{
+	char path[256];
+	char *map1, *map2;
+	uint64_t pfn1, pfn2;
+	char c;
+	int fd;
+
+	TEST_START("MAP_PRIVATE read faults share a page cache page");
+	test_path(path, sizeof(path), base_file);
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		TEST_FAIL("open: %s", strerror(errno));
+		return;
+	}
+	if (pread(fd, &c, 1, PAGE_SIZE - 1) != 1) {
+		TEST_FAIL("%s is shorter than a page", base_file);
+		close(fd);
+		return;
+	}
+
+	map1 = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+	map2 = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (map1 == MAP_FAILED || map2 == MAP_FAILED) {
+		TEST_FAIL("mmap: %s", strerror(errno));
+		goto out;
+	}
+
+	if (map1[PAGE_SIZE - 1] != c || map2[PAGE_SIZE - 1] != c) {
+		TEST_FAIL("wrong data");
+		goto out;
+	}
+
+	pfn1 = vaddr_pfn(map1);
+	pfn2 = vaddr_pfn(map2);
+	if (!pfn1 || !pfn2) {
+		printf("SKIP (PFNs need root)\n");
+		tests_run--;
+		goto out;
+	}
+	if (pfn1 != pfn2) {
+		TEST_FAIL("mappings got separate pages (pfn %#llx, %#llx)",
+			  (unsigned long long)pfn1, (unsigned long long)pfn2);
+		goto out;
+	}
+	if (drain_lru()) {
+		TEST_FAIL("compact_memory: %s", strerror(errno));
+		goto out;
+	}
+	/* Compaction may have moved it, which is as good */
+	pfn1 = vaddr_pfn(map1);
+	if (pfn_on_lru(pfn1) == 0) {
+		TEST_FAIL("page %#llx is not on the LRU",
+			  (unsigned long long)pfn1);
+		goto out;
+	}
+
+	TEST_PASS();
+out:
+	if (map1 != MAP_FAILED)
+		munmap(map1, PAGE_SIZE);
+	if (map2 != MAP_FAILED)
+		munmap(map2, PAGE_SIZE);
+	close(fd);
+}
+
+/*
+ * Test 12: write() reaches MAP_PRIVATE pages the mapping has not written,
+ * in mappings made before and after it, for a file of the overlay and,
+ * with base_file, for base image data the write moves to the overlay
+ */
+static void test_map_private_sees_write(const char *name)
+{
+	char path[256];
+	char *old_map, *new_map = MAP_FAILED;
+	char before;
+	int fd;
+
+	TEST_START(name ? "MAP_PRIVATE sees write() to base image data" :
+			  "MAP_PRIVATE sees write()");
+	test_path(path, sizeof(path), name ? name : TEST_FILE);
+
+	fd = name ? open(path, O_RDWR) : create_filled(path, 'a', PAGE_SIZE);
+	if (fd < 0) {
+		TEST_FAIL("open: %s", strerror(errno));
+		return;
+	}
+
+	old_map = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (old_map == MAP_FAILED) {
+		TEST_FAIL("mmap: %s", strerror(errno));
+		goto out;
+	}
+	before = old_map[0];
+	if (pwrite(fd, before == 'b' ? "c" : "b", 1, 0) != 1) {
+		TEST_FAIL("pwrite: %s", strerror(errno));
+		goto out;
+	}
+
+	new_map = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (new_map == MAP_FAILED) {
+		TEST_FAIL("mmap: %s", strerror(errno));
+		goto out;
+	}
+	if (new_map[0] == before) {
+		TEST_FAIL("new mapping reads stale data");
+		goto out;
+	}
+	if (old_map[0] == before) {
+		TEST_FAIL("existing mapping reads stale data");
+		goto out;
+	}
+
+	TEST_PASS();
+out:
+	if (old_map != MAP_FAILED)
+		munmap(old_map, PAGE_SIZE);
+	if (new_map != MAP_FAILED)
+		munmap(new_map, PAGE_SIZE);
+	close(fd);
+	if (!name)
+		cleanup_file(TEST_FILE);
+}
+
 int main(int argc, char *argv[])
 {
-	if (argc != 2) {
-		fprintf(stderr, "Usage: %s <mountpoint>\n", argv[0]);
+	if (argc != 2 && argc != 3) {
+		fprintf(stderr, "Usage: %s <mountpoint> [base-file]\n", argv[0]);
 		return 1;
 	}
 	mountpoint = argv[1];
+	base_file = argc == 3 ? argv[2] : NULL;
 	PAGE_SIZE = sysconf(_SC_PAGESIZE);
 
 	printf("DAXFS mmap test suite\n");
@@ -713,6 +912,11 @@ int main(int argc, char *argv[])
 	test_large_mmap();
 	test_mmap_readonly();
 	test_mmap_persistence();
+	test_map_private_sees_write(NULL);
+	if (base_file) {
+		test_map_private_page_cache();
+		test_map_private_sees_write(base_file);
+	}
 
 	printf("\n========================================\n");
 	printf("Results: %d/%d tests passed\n", tests_passed, tests_run);

@@ -273,6 +273,24 @@ static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
  */
 
 /*
+ * Private mappings may hold a copy of [pos, pos + len): a page cache
+ * page, or a page of their own while the data lives in the overlay.
+ * Drop both, so that the next fault reads what was just written.
+ */
+static void daxfs_drop_private_copies(struct inode *inode, loff_t pos,
+				      size_t len)
+{
+	struct address_space *mapping = inode->i_mapping;
+	pgoff_t first = pos >> PAGE_SHIFT;
+	pgoff_t last = (pos + len - 1) >> PAGE_SHIFT;
+
+	if (mapping_mapped(mapping))
+		unmap_mapping_pages(mapping, first, last - first + 1, false);
+	if (mapping->nrpages)
+		invalidate_inode_pages2_range(mapping, first, last);
+}
+
+/*
  * Batch-preallocate overlay pages for a range of new (uncached) pages.
  * Scans the write range, identifies pages not yet in the xarray cache,
  * and allocates them in a single pool bump.  Pages are COW'd and cached.
@@ -392,6 +410,7 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		u64 pgoff = pos >> PAGE_SHIFT;
 		u32 intra = pos & (PAGE_SIZE - 1);
 		size_t chunk = min(len, (size_t)(PAGE_SIZE - intra));
+		size_t copied;
 		void *page;
 
 		page = daxfs_overlay_get_page_cached(info, inode, pgoff);
@@ -438,8 +457,9 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 				 GFP_KERNEL);
 		}
 
-		if (daxfs_copy_from_iter(info, page + intra, chunk,
-					 from) != chunk)
+		copied = daxfs_copy_from_iter(info, page + intra, chunk, from);
+		daxfs_drop_private_copies(inode, pos, chunk);
+		if (copied != chunk)
 			return total ? total : -EFAULT;
 
 		pos += chunk;
@@ -567,6 +587,35 @@ static unsigned long daxfs_data_to_pfn(struct daxfs_info *info, void *data)
 	return phys ? (phys >> PAGE_SHIFT) : 0;
 }
 
+/*
+ * Map a copy of data the page cache must not hold. Nothing could migrate
+ * the copy, so it must not be movable: hot-remove of ZONE_MOVABLE expects
+ * every page there to move.
+ */
+static vm_fault_t daxfs_fault_copy(struct vm_fault *vmf,
+				   struct daxfs_info *info, void *data,
+				   size_t len, s32 pcslot)
+{
+	struct page *page = alloc_page(GFP_HIGHUSER);
+	void *dst;
+
+	if (!page) {
+		daxfs_pcache_put_page(info, pcslot);
+		return VM_FAULT_OOM;
+	}
+
+	dst = kmap_local_page(page);
+	daxfs_copy_page(dst, data, len);
+	kunmap_local(dst);
+
+	daxfs_pcache_put_page(info, pcslot);
+
+	__SetPageUptodate(page);
+	lock_page(page);
+	vmf->page = page;
+	return VM_FAULT_LOCKED;
+}
+
 static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -574,7 +623,6 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
 	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
 	bool is_write = vmf->flags & FAULT_FLAG_WRITE;
-	bool is_shared = vma->vm_flags & VM_SHARED;
 	void *data;
 	size_t len;
 	unsigned long pfn;
@@ -585,10 +633,8 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	if (is_write && !info->overlay)
 		return VM_FAULT_SIGBUS;
 
-	/*
-	 * Write fault (MAP_SHARED with overlay): allocate overlay page
-	 */
-	if (is_write && is_shared && info->overlay) {
+	/* Write fault: allocate overlay page */
+	if (is_write) {
 		u64 pgoff = pos >> PAGE_SHIFT;
 
 		sb_start_pagefault(inode->i_sb);
@@ -625,7 +671,7 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 
 		/*
 		 * Direct PFN mapping for page-aligned overlay data.
-		 * Non-aligned pages fall through to anonymous copy.
+		 * Non-aligned pages fall through to a copy.
 		 */
 		if (IS_ALIGNED((unsigned long)data, PAGE_SIZE)) {
 			pfn = daxfs_data_to_pfn(info, data);
@@ -644,10 +690,10 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 					    PAGE_SIZE, &len, &pcslot);
 
 		/*
-		 * MAP_SHARED with page-aligned data: use direct PFN mapping.
+		 * Page-aligned data: use direct PFN mapping.
 		 * Never use PFN mapping for pcache data (can be evicted).
 		 */
-		if (is_shared && data &&
+		if (data &&
 		    IS_ALIGNED((unsigned long)data, PAGE_SIZE) &&
 		    !daxfs_is_pcache_data(info, data)) {
 			daxfs_pcache_put_page(info, pcslot);
@@ -658,33 +704,8 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 							   vma->vm_page_prot);
 		}
 
-		/*
-		 * Fall back to anonymous pages for:
-		 * - MAP_PRIVATE (COW requires struct pages)
-		 * - Non-page-aligned base image data
-		 * - pcache data (can be evicted)
-		 */
-		{
-			struct page *page;
-			void *dst;
-
-			page = alloc_page(GFP_HIGHUSER_MOVABLE);
-			if (!page) {
-				daxfs_pcache_put_page(info, pcslot);
-				return VM_FAULT_OOM;
-			}
-
-			dst = kmap_local_page(page);
-			daxfs_copy_page(dst, data, len);
-			kunmap_local(dst);
-
-			daxfs_pcache_put_page(info, pcslot);
-
-			__SetPageUptodate(page);
-			lock_page(page);
-			vmf->page = page;
-			return VM_FAULT_LOCKED;
-		}
+		/* Non-page-aligned base image data, or pcache data */
+		return daxfs_fault_copy(vmf, info, data, len, pcslot);
 	}
 }
 
@@ -749,6 +770,45 @@ static const struct vm_operations_struct daxfs_dax_vm_ops = {
 	.pfn_mkwrite	= daxfs_dax_pfn_mkwrite,
 };
 
+/* Base image data never changes, so the page cache may keep a copy */
+static bool daxfs_page_immutable(struct daxfs_info *info,
+				 struct inode *inode, pgoff_t pgoff)
+{
+	if (info->pcache || !daxfs_valid_base_ino(info, inode->i_ino))
+		return false;
+	return !info->overlay ||
+	       !daxfs_overlay_get_page_cached(info, inode, pgoff);
+}
+
+/*
+ * Private mappings share page cache pages, which reclaim and migration
+ * can move. Data that may change, in this kernel or another, is copied
+ * at fault time instead, as the page cache would serve it stale.
+ */
+static vm_fault_t daxfs_private_fault(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
+	size_t len = 0;
+	s32 pcslot;
+	void *data;
+
+	if (daxfs_page_immutable(info, inode, vmf->pgoff))
+		return filemap_fault(vmf);
+
+	if (pos >= i_size_read(inode))
+		return VM_FAULT_SIGBUS;
+
+	data = daxfs_base_file_data(info, inode, pos, PAGE_SIZE, &len, &pcslot);
+	return daxfs_fault_copy(vmf, info, data, len, pcslot);
+}
+
+/* No ->map_pages: fault-around would map cached pages without the check */
+static const struct vm_operations_struct daxfs_private_vm_ops = {
+	.fault		= daxfs_private_fault,
+};
+
 /*
  * ============================================================================
  * File operations
@@ -765,10 +825,12 @@ static int daxfs_file_mmap(struct file *file, struct vm_area_struct *vma)
 
 	file_accessed(file);
 
-	if (vma->vm_flags & VM_SHARED)
+	if (vma->vm_flags & VM_SHARED) {
 		vm_flags_set(vma, VM_PFNMAP);
-
-	vma->vm_ops = &daxfs_dax_vm_ops;
+		vma->vm_ops = &daxfs_dax_vm_ops;
+	} else {
+		vma->vm_ops = &daxfs_private_vm_ops;
+	}
 	return 0;
 }
 
@@ -796,8 +858,40 @@ long daxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return -ENOTTY;
 }
 
+/* Only private mappings of base image data use the page cache */
+static int daxfs_read_folio(struct file *file, struct folio *folio)
+{
+	struct inode *inode = folio->mapping->host;
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	loff_t pos = folio_pos(folio);
+	loff_t end = min_t(loff_t, pos + PAGE_SIZE, i_size_read(inode));
+	void *dst = kmap_local_folio(folio, 0);
+	size_t done = 0;
+
+	while (pos + done < end) {
+		size_t len = 0;
+		s32 pcslot;
+		void *src = daxfs_base_file_data(info, inode, pos + done,
+						 end - pos - done, &len, &pcslot);
+
+		if (src && len)
+			memcpy(dst + done, src, len);
+		daxfs_pcache_put_page(info, pcslot);
+		if (!src || !len)
+			break;
+		done += len;
+	}
+	memset(dst + done, 0, PAGE_SIZE - done);
+	kunmap_local(dst);
+
+	folio_mark_uptodate(folio);
+	folio_unlock(folio);
+	return 0;
+}
+
 const struct address_space_operations daxfs_aops = {
-	/* Empty - DAX bypasses page cache */
+	.read_folio	= daxfs_read_folio,
+	.migrate_folio	= filemap_migrate_folio,
 };
 
 static int daxfs_fsync(struct file *file, loff_t start, loff_t end,
