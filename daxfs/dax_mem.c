@@ -12,8 +12,31 @@
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
 #include <linux/mm.h>
+#include <linux/sched.h>
+#include <linux/sizes.h>
 #include <linux/uio.h>
 #include "daxfs.h"
+
+/*
+ * A dma-buf that is one run of physical memory has an address the region
+ * can be found at again, by this kernel or by one that replaces it. The
+ * exporter does not say whether it is, so every page is asked.
+ */
+static phys_addr_t daxfs_dmabuf_phys(struct daxfs_info *info)
+{
+	phys_addr_t first = daxfs_mem_phys(info, 0);
+	u64 off;
+
+	if (!first || !PAGE_ALIGNED(info->mem))
+		return 0;
+	for (off = PAGE_SIZE; off < info->size; off += PAGE_SIZE) {
+		if (daxfs_mem_phys(info, off) != first + off)
+			return 0;
+		if (!(off & (SZ_64M - 1)))
+			cond_resched();
+	}
+	return first;
+}
 
 /**
  * daxfs_mem_init_dmabuf - Initialize storage from dma-buf
@@ -43,6 +66,7 @@ int daxfs_mem_init_dmabuf(struct daxfs_info *info, struct file *dmabuf_file)
 	info->dmabuf = dmabuf;
 	info->mem = info->dma_map.vaddr;
 	info->size = dmabuf->size;
+	info->phys_addr = daxfs_dmabuf_phys(info);
 
 	/*
 	 * dma-buf / dma_heap memory is cache-coherent within this host, so the

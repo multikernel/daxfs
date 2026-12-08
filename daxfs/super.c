@@ -412,7 +412,8 @@ static int daxfs_show_options(struct seq_file *m, struct dentry *root)
 		seq_printf(m, ",name=%s", info->name);
 	if (info->dmabuf)
 		seq_puts(m, ",source=dmabuf");
-	else
+	/* A dma-buf scattered over memory has no address to show */
+	if (info->phys_addr)
 		seq_printf(m, ",phys=0x%llx", (unsigned long long)info->phys_addr);
 	seq_printf(m, ",size=%zu", info->size);
 	if (info->overlay)
