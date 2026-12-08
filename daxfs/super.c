@@ -464,6 +464,7 @@ static void __exit daxfs_exit(void)
 module_init(daxfs_init);
 module_exit(daxfs_exit);
 MODULE_LICENSE("GPL");
+MODULE_ALIAS_FS("daxfs");
 MODULE_AUTHOR("Cong Wang <cwang@multikernel.io>");
 MODULE_DESCRIPTION("DAX-based filesystem for shared memory");
 MODULE_VERSION(DAXFS_RELEASE_STRING);
