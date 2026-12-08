@@ -633,6 +633,14 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	if (is_write && !info->overlay)
 		return VM_FAULT_SIGBUS;
 
+	/*
+	 * A read fault on a hole or on unaligned data maps a private copy,
+	 * and a later write through a writable shared mapping would stay in
+	 * that copy, unseen by the file. Give the page its storage now.
+	 */
+	if (!is_write && info->overlay && (vma->vm_flags & VM_WRITE))
+		is_write = true;
+
 	/* Write fault: allocate overlay page */
 	if (is_write) {
 		u64 pgoff = pos >> PAGE_SHIFT;
