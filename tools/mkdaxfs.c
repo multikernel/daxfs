@@ -71,7 +71,11 @@ struct lazy_cma_allocation_data {
 #define LAZY_CMA_IOCTL_ALLOC	_IOWR(LAZY_CMA_IOC_MAGIC, 0x0, \
 				      struct lazy_cma_allocation_data)
 
-#define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
+/*
+ * Cast (a) to uint64_t first: otherwise ~((a) - 1) is evaluated in 32 bits
+ * and any value above 4GiB is truncated.
+ */
+#define ALIGN(x, a) (((x) + ((uint64_t)(a) - 1)) & ~((uint64_t)(a) - 1))
 
 struct file_entry {
 	char path[PATH_MAX];
@@ -491,7 +495,7 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
 			if (!split && !e->is_hardlink) {
 				char fullpath[PATH_MAX * 2];
 				int fd;
-				ssize_t n;
+				size_t done = 0;
 
 				snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
 				fd = open(fullpath, O_RDONLY);
@@ -499,9 +503,29 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
 					perror(fullpath);
 					continue;
 				}
-				n = read(fd, mem + e->data_offset, e->st.st_size);
-				if (n < 0)
-					perror(fullpath);
+				/*
+				 * One read() returns at most MAX_RW_COUNT (about 2GiB), so a larger file
+				 * has to be read in a loop. Otherwise the tail keeps the zeros from the
+				 * memset above and the image looks complete while being empty.
+				 */
+				while (done < (size_t)e->st.st_size) {
+					ssize_t n = read(fd,
+							 (char *)mem + e->data_offset + done,
+							 (size_t)e->st.st_size - done);
+
+					if (n < 0) {
+						perror(fullpath);
+						break;
+					}
+					if (n == 0) {
+						fprintf(stderr,
+							"%s: short read (%zu/%zu bytes)\n",
+							fullpath, done,
+							(size_t)e->st.st_size);
+						break;
+					}
+					done += (size_t)n;
+				}
 				close(fd);
 			}
 		} else if (S_ISLNK(e->st.st_mode)) {
@@ -583,7 +607,7 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
 		if (S_ISREG(e->st.st_mode) && !e->is_hardlink && e->st.st_size > 0) {
 			char fullpath[PATH_MAX * 2];
 			int src_fd;
-			ssize_t n;
+			size_t done = 0;
 
 			snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
 			src_fd = open(fullpath, O_RDONLY);
@@ -591,9 +615,28 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
 				perror(fullpath);
 				continue;
 			}
-			n = read(src_fd, (char *)mem + e->data_offset, e->st.st_size);
-			if (n < 0)
-				perror(fullpath);
+			/*
+			 * One read() is capped at about 2GiB, so read large files in a loop
+			 * (see write_base_image).
+			 */
+			while (done < (size_t)e->st.st_size) {
+				ssize_t n = read(src_fd,
+						 (char *)mem + e->data_offset + done,
+						 (size_t)e->st.st_size - done);
+
+				if (n < 0) {
+					perror(fullpath);
+					break;
+				}
+				if (n == 0) {
+					fprintf(stderr,
+						"%s: short read (%zu/%zu bytes)\n",
+						fullpath, done,
+						(size_t)e->st.st_size);
+					break;
+				}
+				done += (size_t)n;
+			}
 			close(src_fd);
 		}
 	}
