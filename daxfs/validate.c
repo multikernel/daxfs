@@ -2,8 +2,9 @@
 /*
  * daxfs image validation
  *
- * Validates base image and overlay structure for security when mounting
- * untrusted images. Enabled with the 'validate' mount option.
+ * daxfs_validate_super() checks the layout every pointer into the image is
+ * built from, and runs on every mount. The 'validate' mount option adds
+ * daxfs_validate_base_image(), which walks every base inode.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
@@ -38,6 +39,14 @@ static inline bool regions_overlap(u64 a_start, u64 a_size,
 	return a_start < b_start + b_size && b_start < a_start + a_size;
 }
 
+/* An array that must sit between a region's header and its end */
+static inline bool array_in_region(u64 off, u64 len, u64 hdr_size,
+				   u64 region_size)
+{
+	return off >= hdr_size && off <= region_size &&
+	       len <= region_size - off;
+}
+
 /*
  * Validate the base image structure for security (flat directory format).
  * Reads layout fields from the main superblock.
@@ -46,9 +55,8 @@ int daxfs_validate_base_image(struct daxfs_info *info)
 {
 	struct daxfs_super *super = info->super;
 	u64 base_offset = le64_to_cpu(super->base_offset);
-	u64 base_size = le64_to_cpu(super->base_size);
 	u64 inode_offset, data_offset;
-	u32 inode_count, i;
+	u32 inode_count, root_mode, i;
 	bool pcache_present = le64_to_cpu(super->pcache_offset) != 0;
 
 	if (!base_offset)
@@ -57,31 +65,12 @@ int daxfs_validate_base_image(struct daxfs_info *info)
 	inode_offset = le64_to_cpu(super->inode_offset);
 	data_offset = le64_to_cpu(super->data_offset);
 	inode_count = le32_to_cpu(super->inode_count);
-	if (inode_count == 0) {
-		pr_err("daxfs: base image has no inodes\n");
+
+	root_mode = le32_to_cpu(
+		info->base_inodes[le32_to_cpu(super->root_inode) - 1].mode);
+	if (!S_ISDIR(root_mode)) {
+		pr_err("daxfs: root inode is not a directory\n");
 		return -EINVAL;
-	}
-
-	if (inode_offset > base_size ||
-	    (u64)inode_count * DAXFS_INODE_SIZE > base_size - inode_offset) {
-		pr_err("daxfs: inode table exceeds base image bounds\n");
-		return -EINVAL;
-	}
-
-	if (le32_to_cpu(super->root_inode) < 1 ||
-	    le32_to_cpu(super->root_inode) > inode_count) {
-		pr_err("daxfs: invalid root inode number\n");
-		return -EINVAL;
-	}
-
-	{
-		u32 root_idx = le32_to_cpu(super->root_inode) - 1;
-		u32 root_mode = le32_to_cpu(info->base_inodes[root_idx].mode);
-
-		if (!S_ISDIR(root_mode)) {
-			pr_err("daxfs: root inode is not a directory\n");
-			return -EINVAL;
-		}
 	}
 
 	for (i = 0; i < inode_count; i++) {
@@ -201,9 +190,142 @@ int daxfs_validate_base_image(struct daxfs_info *info)
 	return 0;
 }
 
-/*
- * Validate overall image structure bounds
- */
+static int daxfs_validate_base_layout(struct daxfs_info *info)
+{
+	struct daxfs_super *super = info->super;
+	u64 offset = le64_to_cpu(super->base_offset);
+	u64 size = le64_to_cpu(super->base_size);
+	u64 inode_offset = le64_to_cpu(super->inode_offset);
+	u32 inode_count = le32_to_cpu(super->inode_count);
+	u32 root_ino = le32_to_cpu(super->root_inode);
+
+	if (!offset)
+		return 0;
+
+	if (!daxfs_valid_offset(info, offset, size)) {
+		pr_err("daxfs: base image region exceeds image bounds\n");
+		return -EINVAL;
+	}
+
+	if (inode_count == 0) {
+		pr_err("daxfs: base image has no inodes\n");
+		return -EINVAL;
+	}
+
+	if (!array_in_region(inode_offset, (u64)inode_count * DAXFS_INODE_SIZE,
+			     0, size)) {
+		pr_err("daxfs: inode table exceeds base image bounds\n");
+		return -EINVAL;
+	}
+
+	if (root_ino < 1 || root_ino > inode_count) {
+		pr_err("daxfs: invalid root inode number\n");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int daxfs_validate_overlay(struct daxfs_info *info)
+{
+	struct daxfs_super *super = info->super;
+	u64 offset = le64_to_cpu(super->overlay_offset);
+	u64 size = le64_to_cpu(super->overlay_size);
+	u32 bucket_count = le32_to_cpu(super->overlay_bucket_count);
+	struct daxfs_overlay_header *hdr;
+	u64 bucket_off, bucket_len, pool_off, pool_len, min_size;
+
+	if (!offset)
+		return 0;
+
+	if (!daxfs_valid_offset(info, offset, size)) {
+		pr_err("daxfs: overlay region exceeds image bounds\n");
+		return -EINVAL;
+	}
+
+	if (!bucket_count || !is_power_of_2(bucket_count)) {
+		pr_err("daxfs: overlay bucket_count %u not power of 2\n",
+		       bucket_count);
+		return -EINVAL;
+	}
+
+	bucket_len = (u64)bucket_count * sizeof(struct daxfs_overlay_bucket);
+	min_size = info->block_size + ALIGN(bucket_len, info->block_size);
+	if (size < min_size) {
+		pr_err("daxfs: overlay region too small (%llu < %llu)\n",
+		       size, min_size);
+		return -EINVAL;
+	}
+
+	hdr = daxfs_mem_ptr(info, offset);
+	bucket_off = le64_to_cpu(hdr->bucket_offset);
+	pool_off = le64_to_cpu(hdr->pool_offset);
+	pool_len = le64_to_cpu(hdr->pool_size);
+
+	if (!array_in_region(bucket_off, bucket_len, sizeof(*hdr), size) ||
+	    !array_in_region(pool_off, pool_len, sizeof(*hdr), size) ||
+	    regions_overlap(bucket_off, bucket_len, pool_off, pool_len)) {
+		pr_err("daxfs: overlay buckets or pool out of place\n");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int daxfs_validate_pcache(struct daxfs_info *info)
+{
+	struct daxfs_super *super = info->super;
+	u64 offset = le64_to_cpu(super->pcache_offset);
+	u64 size = le64_to_cpu(super->pcache_size);
+	u32 slot_count = le32_to_cpu(super->pcache_slot_count);
+	struct daxfs_pcache_header *hdr;
+	u64 meta_off, meta_len, data_off, data_len, min_size;
+
+	if (!offset)
+		return 0;
+
+	if (!daxfs_valid_offset(info, offset, size)) {
+		pr_err("daxfs: pcache region exceeds image bounds\n");
+		return -EINVAL;
+	}
+
+	if (!slot_count || !is_power_of_2(slot_count)) {
+		pr_err("daxfs: pcache slot_count %u not power of 2\n",
+		       slot_count);
+		return -EINVAL;
+	}
+
+	if (slot_count < PCACHE_PROBE_LEN) {
+		pr_err("daxfs: pcache slot_count %u < probe length %u\n",
+		       slot_count, PCACHE_PROBE_LEN);
+		return -EINVAL;
+	}
+
+	meta_len = (u64)slot_count * sizeof(struct daxfs_pcache_slot);
+	data_len = (u64)slot_count * info->block_size;
+	min_size = info->block_size + ALIGN(meta_len, info->block_size) +
+		   data_len;
+	if (size < min_size) {
+		pr_err("daxfs: pcache region too small (%llu < %llu)\n",
+		       size, min_size);
+		return -EINVAL;
+	}
+
+	hdr = daxfs_mem_ptr(info, offset);
+	meta_off = le64_to_cpu(hdr->slot_meta_offset);
+	data_off = le64_to_cpu(hdr->slot_data_offset);
+
+	if (!array_in_region(meta_off, meta_len, sizeof(*hdr), size) ||
+	    !array_in_region(data_off, data_len, sizeof(*hdr), size) ||
+	    regions_overlap(meta_off, meta_len, data_off, data_len)) {
+		pr_err("daxfs: pcache slot arrays out of place\n");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/* Every pointer into the image is built from what this checks */
 int daxfs_validate_super(struct daxfs_info *info)
 {
 	u64 base_offset = le64_to_cpu(info->super->base_offset);
@@ -213,80 +335,15 @@ int daxfs_validate_super(struct daxfs_info *info)
 	u64 pcache_offset = le64_to_cpu(info->super->pcache_offset);
 	u64 pcache_size = le64_to_cpu(info->super->pcache_size);
 	u64 super_size = sizeof(struct daxfs_super);
+	int ret;
 
-	/* Validate base image region bounds */
-	if (base_offset != 0) {
-		if (!daxfs_valid_offset(info, base_offset, base_size)) {
-			pr_err("daxfs: base image region exceeds image bounds\n");
-			return -EINVAL;
-		}
-	}
-
-	/* Validate overlay region bounds */
-	if (overlay_offset != 0) {
-		u32 bucket_count = le32_to_cpu(info->super->overlay_bucket_count);
-
-		if (!daxfs_valid_offset(info, overlay_offset, overlay_size)) {
-			pr_err("daxfs: overlay region exceeds image bounds\n");
-			return -EINVAL;
-		}
-
-		if (bucket_count == 0 ||
-		    (bucket_count & (bucket_count - 1)) != 0) {
-			pr_err("daxfs: overlay bucket_count %u not power of 2\n",
-			       bucket_count);
-			return -EINVAL;
-		}
-
-		{
-			u64 bucket_array_size = ALIGN(
-				(u64)bucket_count *
-				sizeof(struct daxfs_overlay_bucket),
-				info->block_size);
-			u64 min_size = info->block_size + bucket_array_size;
-
-			if (overlay_size < min_size) {
-				pr_err("daxfs: overlay region too small (%llu < %llu)\n",
-				       overlay_size, min_size);
-				return -EINVAL;
-			}
-		}
-	}
-
-	/* Validate page cache region bounds */
-	if (pcache_offset != 0) {
-		u32 slot_count = le32_to_cpu(info->super->pcache_slot_count);
-
-		if (!daxfs_valid_offset(info, pcache_offset, pcache_size)) {
-			pr_err("daxfs: pcache region exceeds image bounds\n");
-			return -EINVAL;
-		}
-
-		if (slot_count == 0 || (slot_count & (slot_count - 1)) != 0) {
-			pr_err("daxfs: pcache slot_count %u not power of 2\n",
-			       slot_count);
-			return -EINVAL;
-		}
-
-		if (slot_count < PCACHE_PROBE_LEN) {
-			pr_err("daxfs: pcache slot_count %u < probe length %u\n",
-			       slot_count, PCACHE_PROBE_LEN);
-			return -EINVAL;
-		}
-
-		{
-			u64 meta_size = ALIGN((u64)slot_count * sizeof(struct daxfs_pcache_slot),
-					      info->block_size);
-			u64 data_size = (u64)slot_count * info->block_size;
-			u64 min_size = info->block_size + meta_size + data_size;
-
-			if (pcache_size < min_size) {
-				pr_err("daxfs: pcache region too small (%llu < %llu)\n",
-				       pcache_size, min_size);
-				return -EINVAL;
-			}
-		}
-	}
+	ret = daxfs_validate_base_layout(info);
+	if (!ret)
+		ret = daxfs_validate_overlay(info);
+	if (!ret)
+		ret = daxfs_validate_pcache(info);
+	if (ret)
+		return ret;
 
 	/* Validate regions don't overlap */
 	if (base_size > 0 && regions_overlap(0, super_size, base_offset, base_size)) {
