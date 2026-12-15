@@ -136,6 +136,9 @@ struct daxfs_dirent {
 /* Dirent flags */
 #define DAXFS_OVL_DIRENT_TOMBSTONE	(1 << 0)
 
+/* Inode flags */
+#define DAXFS_OVL_INODE_NO_BASE		(1 << 0)	/* Base data truncated away */
+
 /* Sentinel for end of dirent hash collision chain */
 #define DAXFS_OVL_NO_NEXT		(((__u64)-1))
 

@@ -83,6 +83,16 @@ static void *daxfs_overlay_get_page_cached(struct daxfs_info *info,
 	return page;
 }
 
+/* Once a truncate cuts into the base data, the base is never read again */
+static bool daxfs_base_dropped(struct daxfs_info *info, struct inode *inode)
+{
+	struct daxfs_ovl_inode_entry *oie;
+
+	oie = daxfs_overlay_get_inode(info, inode->i_ino);
+	return oie && (le32_to_cpu(READ_ONCE(oie->flags)) &
+		       DAXFS_OVL_INODE_NO_BASE);
+}
+
 void *daxfs_base_file_data(struct daxfs_info *info,
 			   struct inode *inode,
 			   loff_t pos, size_t len, size_t *out_len,
@@ -117,7 +127,7 @@ void *daxfs_base_file_data(struct daxfs_info *info,
 	data_offset = le64_to_cpu(raw->data_offset);
 	file_size = le64_to_cpu(raw->size);
 
-	if (pos >= file_size)
+	if (pos >= file_size || daxfs_base_dropped(info, inode))
 		return NULL;
 
 	avail = file_size - pos;
@@ -529,6 +539,98 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
+static void daxfs_copy_page(void *dst, const void *src, size_t len)
+{
+	if (src && len > 0) {
+		memcpy(dst, src, min(len, (size_t)PAGE_SIZE));
+		if (len < PAGE_SIZE)
+			memset(dst + len, 0, PAGE_SIZE - len);
+	} else {
+		memset(dst, 0, PAGE_SIZE);
+	}
+}
+
+/* Give page @pgoff its own overlay page, copied from the base */
+static void *daxfs_overlay_cow_page(struct daxfs_info *info,
+				    struct inode *inode, u64 pgoff)
+{
+	void *data, *base;
+	size_t base_len;
+	u64 pool_off;
+	s32 pcslot;
+
+	data = daxfs_overlay_get_page_cached(info, inode, pgoff);
+	if (data)
+		return data;
+
+	data = daxfs_overlay_alloc_page(info, inode->i_ino, pgoff, &pool_off);
+	if (!data)
+		return ERR_PTR(-ENOSPC);
+
+	base = daxfs_base_file_data(info, inode, (loff_t)pgoff << PAGE_SHIFT,
+				    PAGE_SIZE, &base_len, &pcslot);
+	if (IS_ERR(base))
+		return base;
+	daxfs_copy_page(data, base, base_len);
+	daxfs_pcache_put_page(info, pcslot);
+
+	data = daxfs_overlay_publish_page(info, inode->i_ino, pgoff, pool_off,
+					  data);
+	if (!data)
+		return ERR_PTR(-ENOSPC);
+	xa_store(&DAXFS_I(inode)->ovl_pages, pgoff, data, GFP_KERNEL);
+	return data;
+}
+
+/*
+ * Before a truncate to @size drops the base data, copy the base pages
+ * below @size into the overlay. Returns 1 if the base must be dropped.
+ */
+static int daxfs_copy_up_base(struct daxfs_info *info, struct inode *inode,
+			      loff_t size)
+{
+	u64 pgoff;
+
+	if (!info->base_inodes || !daxfs_valid_base_ino(info, inode->i_ino) ||
+	    daxfs_base_dropped(info, inode) ||
+	    size >= le64_to_cpu(info->base_inodes[inode->i_ino - 1].size))
+		return 0;
+
+	for (pgoff = 0; pgoff < DIV_ROUND_UP(size, PAGE_SIZE); pgoff++) {
+		void *page = daxfs_overlay_cow_page(info, inode, pgoff);
+
+		if (IS_ERR(page))
+			return PTR_ERR(page);
+		cond_resched();
+	}
+	return 1;
+}
+
+/* Overlay pages cannot leave the hash, so zero them from @from to @to */
+static void daxfs_zero_overlay(struct daxfs_info *info, struct inode *inode,
+			       loff_t from, loff_t to)
+{
+	u64 end = min_t(u64, DIV_ROUND_UP(to, PAGE_SIZE),
+			DAXFS_OVL_MAX_PGOFF + 1);
+	u64 pgoff = from >> PAGE_SHIFT;
+	u32 intra = offset_in_page(from);
+	void *page;
+
+	if (intra) {
+		page = daxfs_overlay_get_page_cached(info, inode, pgoff);
+		if (page)
+			memset(page + intra, 0, PAGE_SIZE - intra);
+		pgoff++;
+	}
+
+	for (; pgoff < end; pgoff++) {
+		page = daxfs_overlay_get_page_cached(info, inode, pgoff);
+		if (page)
+			memset(page, 0, PAGE_SIZE);
+		cond_resched();
+	}
+}
+
 static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			 struct iattr *attr)
 {
@@ -536,6 +638,8 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
 	struct daxfs_ovl_inode_entry ie;
 	struct daxfs_ovl_inode_entry *existing;
+	loff_t old_size = i_size_read(inode);
+	int drop_base = 0;
 	int ret;
 
 	if (!info->overlay)
@@ -545,6 +649,12 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (ret)
 		return ret;
 
+	if (attr->ia_valid & ATTR_SIZE) {
+		drop_base = daxfs_copy_up_base(info, inode, attr->ia_size);
+		if (drop_base < 0)
+			return drop_base;
+	}
+
 	/*
 	 * If overlay inode exists, update individual fields in-place.
 	 * Each WRITE_ONCE is atomic for its field width, so concurrent
@@ -552,6 +662,13 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	 */
 	existing = daxfs_overlay_get_inode(info, inode->i_ino);
 	if (existing) {
+		/* Another host may have extended the file past our i_size */
+		old_size = max_t(loff_t, old_size,
+				 le64_to_cpu(READ_ONCE(existing->size)));
+		if (drop_base)
+			WRITE_ONCE(existing->flags, cpu_to_le32(
+				le32_to_cpu(READ_ONCE(existing->flags)) |
+				DAXFS_OVL_INODE_NO_BASE));
 		if (attr->ia_valid & ATTR_SIZE)
 			WRITE_ONCE(existing->size, cpu_to_le64(attr->ia_size));
 		if (attr->ia_valid & ATTR_MODE)
@@ -577,7 +694,7 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		ie.size = cpu_to_le64((attr->ia_valid & ATTR_SIZE) ?
 			attr->ia_size : inode->i_size);
 		ie.nlink = cpu_to_le32(inode->i_nlink);
-		ie.flags = 0;
+		ie.flags = cpu_to_le32(drop_base ? DAXFS_OVL_INODE_NO_BASE : 0);
 
 		ret = daxfs_overlay_set_inode(info, inode->i_ino, &ie);
 		if (ret)
@@ -592,6 +709,8 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (attr->ia_valid & ATTR_SIZE) {
 		truncate_setsize(inode, attr->ia_size);
 		daxfs_update_blocks(inode);
+		if (attr->ia_size < old_size)
+			daxfs_zero_overlay(info, inode, attr->ia_size, old_size);
 	}
 
 	setattr_copy(idmap, inode, attr);
@@ -603,17 +722,6 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
  * DAX mmap fault handling
  * ============================================================================
  */
-
-static void daxfs_copy_page(void *dst, const void *src, size_t len)
-{
-	if (src && len > 0) {
-		memcpy(dst, src, min(len, (size_t)PAGE_SIZE));
-		if (len < PAGE_SIZE)
-			memset(dst + len, 0, PAGE_SIZE - len);
-	} else {
-		memset(dst, 0, PAGE_SIZE);
-	}
-}
 
 static unsigned long daxfs_data_to_pfn(struct daxfs_info *info, void *data)
 {
@@ -658,42 +766,12 @@ static vm_fault_t daxfs_fault_copy(struct vm_fault *vmf,
 static void *daxfs_fault_overlay_page(struct daxfs_info *info,
 				      struct inode *inode, loff_t pos)
 {
-	u64 pgoff = pos >> PAGE_SHIFT;
 	void *data;
 
 	sb_start_pagefault(inode->i_sb);
-	data = daxfs_overlay_get_page_cached(info, inode, pgoff);
-	if (!data) {
-		u64 pool_off;
-
-		data = daxfs_overlay_alloc_page(info, inode->i_ino,
-						pgoff, &pool_off);
-		if (data) {
-			size_t base_len;
-			void *base;
-			s32 pcslot = -1;
-
-			/* COW from base BEFORE publishing */
-			base = daxfs_base_file_data(info, inode,
-						    pos, PAGE_SIZE,
-						    &base_len, &pcslot);
-			if (IS_ERR(base)) {
-				data = NULL;
-				goto out;
-			}
-			daxfs_copy_page(data, base, base_len);
-			daxfs_pcache_put_page(info, pcslot);
-
-			data = daxfs_overlay_publish_page(info,
-				inode->i_ino, pgoff, pool_off, data);
-			if (data)
-				xa_store(&DAXFS_I(inode)->ovl_pages, pgoff,
-					 data, GFP_KERNEL);
-		}
-	}
-out:
+	data = daxfs_overlay_cow_page(info, inode, pos >> PAGE_SHIFT);
 	sb_end_pagefault(inode->i_sb);
-	return data;
+	return IS_ERR(data) ? NULL : data;
 }
 
 static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
@@ -807,7 +885,8 @@ static bool daxfs_page_immutable(struct daxfs_info *info,
 	if (info->pcache || !daxfs_valid_base_ino(info, inode->i_ino))
 		return false;
 	return !info->overlay ||
-	       !daxfs_overlay_get_page_cached(info, inode, pgoff);
+	       (!daxfs_overlay_get_page_cached(info, inode, pgoff) &&
+		!daxfs_base_dropped(info, inode));
 }
 
 /*
