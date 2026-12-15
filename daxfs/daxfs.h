@@ -21,6 +21,10 @@
 #include "daxfs_format.h"
 #include "coherence.h"
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
+#define zap_special_vma_range zap_vma_ptes
+#endif
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
 static inline unsigned int inode_state_read_once(struct inode *inode)
 {

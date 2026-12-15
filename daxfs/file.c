@@ -767,7 +767,7 @@ static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
 	if (!pfn)
 		return VM_FAULT_SIGBUS;
 
-	zap_vma_ptes(vma, vmf->address, PAGE_SIZE);
+	zap_special_vma_range(vma, vmf->address, PAGE_SIZE);
 
 	return vmf_insert_pfn_prot(vma, vmf->address, pfn,
 			vm_get_page_prot(vma->vm_flags));
