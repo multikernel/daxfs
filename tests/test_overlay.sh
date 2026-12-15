@@ -260,6 +260,7 @@ setup_split() {
     PAGE_SIZE=$(getconf PAGESIZE)
     dd if=/dev/urandom of="$SPLIT_SOURCE/largefile.bin" bs="$PAGE_SIZE" count=4 2>/dev/null
     LARGE_CKSUM=$(md5sum "$SPLIT_SOURCE/largefile.bin" | awk '{print $1}')
+    dd if=/dev/urandom of="$SPLIT_SOURCE/truncbase.bin" bs="$PAGE_SIZE" count=4 2>/dev/null
 
     # Create more files to exercise multiple cache slots
     for i in $(seq 1 10); do
@@ -596,6 +597,56 @@ test_overlay_extend_base_read() {
     pass "read() returns zeros past extended base data"
 }
 
+test_overlay_truncate_zeroes() {
+    run_test "Truncate discards overlay data"
+
+    local f="$MNT/trunc-stale.bin"
+
+    printf 'AAAAAAAAAAAAAAAA' > "$f" &&
+        truncate -s 0 "$f" &&
+        dd if=/dev/zero of="$f" bs=1 count=1 seek=65536 conv=notrunc status=none \
+        || { fail "Truncate overlay" "Failed to truncate and re-extend"; return; }
+
+    if [ -n "$(dd if="$f" bs=16 count=1 status=none | tr -d '\0')" ]; then
+        fail "Truncate overlay" "Stale data after truncate"
+        return
+    fi
+
+    printf 'BBBBBBBBBBBBBBBB' > "$f" &&
+        truncate -s 4 "$f" &&
+        dd if=/dev/zero of="$f" bs=1 count=1 seek=4096 conv=notrunc status=none \
+        || { fail "Truncate overlay" "Failed to truncate a partial page"; return; }
+
+    if [ -n "$(dd if="$f" bs=1 skip=4 count=12 status=none | tr -d '\0')" ]; then
+        fail "Truncate overlay" "Stale tail in partial page"
+        return
+    fi
+
+    rm -f "$f"
+    pass "Truncate discards overlay data"
+}
+
+test_overlay_truncate_base() {
+    run_test "Truncate discards base image data"
+
+    local f="$MNT/truncbase.bin"
+    local ref="$TEST_DIR/truncbase.ref"
+    local size=$(stat -c %s "$SPLIT_SOURCE/truncbase.bin")
+    local cut=$((PAGE_SIZE + 100))
+
+    head -c "$cut" "$SPLIT_SOURCE/truncbase.bin" > "$ref" &&
+        truncate -s "$cut" "$f" &&
+        truncate -s "$size" "$f" "$ref" \
+        || { fail "Truncate base" "Failed to truncate and re-extend"; return; }
+
+    if ! cmp "$f" "$ref"; then
+        fail "Truncate base" "Content differs from $ref"
+        return
+    fi
+
+    pass "Truncate discards base image data"
+}
+
 #
 # Empty mode tests
 #
@@ -857,6 +908,8 @@ main() {
     test_overlay_truncate
     test_overlay_sparse_read
     test_overlay_extend_base_read
+    test_overlay_truncate_zeroes
+    test_overlay_truncate_base
 
     # Empty mode tests
     setup_empty
