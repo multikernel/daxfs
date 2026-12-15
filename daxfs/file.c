@@ -616,6 +616,43 @@ static vm_fault_t daxfs_fault_copy(struct vm_fault *vmf,
 	return VM_FAULT_LOCKED;
 }
 
+/* Give the page at @pos its own overlay page, copied from the base */
+static void *daxfs_fault_overlay_page(struct daxfs_info *info,
+				      struct inode *inode, loff_t pos)
+{
+	u64 pgoff = pos >> PAGE_SHIFT;
+	void *data;
+
+	sb_start_pagefault(inode->i_sb);
+	data = daxfs_overlay_get_page_cached(info, inode, pgoff);
+	if (!data) {
+		u64 pool_off;
+
+		data = daxfs_overlay_alloc_page(info, inode->i_ino,
+						pgoff, &pool_off);
+		if (data) {
+			size_t base_len;
+			void *base;
+			s32 pcslot = -1;
+
+			/* COW from base BEFORE publishing */
+			base = daxfs_base_file_data(info, inode,
+						    pos, PAGE_SIZE,
+						    &base_len, &pcslot);
+			daxfs_copy_page(data, base, base_len);
+			daxfs_pcache_put_page(info, pcslot);
+
+			data = daxfs_overlay_publish_page(info,
+				inode->i_ino, pgoff, pool_off, data);
+			if (data)
+				xa_store(&DAXFS_I(inode)->ovl_pages, pgoff,
+					 data, GFP_KERNEL);
+		}
+	}
+	sb_end_pagefault(inode->i_sb);
+	return data;
+}
+
 static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -633,47 +670,9 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	if (is_write && !info->overlay)
 		return VM_FAULT_SIGBUS;
 
-	/*
-	 * A read fault on a hole or on unaligned data maps a private copy,
-	 * and a later write through a writable shared mapping would stay in
-	 * that copy, unseen by the file. Give the page its storage now.
-	 */
-	if (!is_write && info->overlay && (vma->vm_flags & VM_WRITE))
-		is_write = true;
-
 	/* Write fault: allocate overlay page */
 	if (is_write) {
-		u64 pgoff = pos >> PAGE_SHIFT;
-
-		sb_start_pagefault(inode->i_sb);
-		data = daxfs_overlay_get_page_cached(info, inode, pgoff);
-		if (!data) {
-			u64 pool_off;
-
-			data = daxfs_overlay_alloc_page(info, inode->i_ino,
-							pgoff, &pool_off);
-			if (data) {
-				/* COW from base BEFORE publishing */
-				size_t base_len;
-				void *base;
-				s32 pcslot = -1;
-
-				base = daxfs_base_file_data(info, inode,
-							    pos, PAGE_SIZE,
-							    &base_len, &pcslot);
-				daxfs_copy_page(data, base, base_len);
-				daxfs_pcache_put_page(info, pcslot);
-
-				/* Publish AFTER COW */
-				data = daxfs_overlay_publish_page(info,
-					inode->i_ino, pgoff, pool_off, data);
-				if (data)
-					xa_store(&DAXFS_I(inode)->ovl_pages,
-						 pgoff, data, GFP_KERNEL);
-			}
-		}
-		sb_end_pagefault(inode->i_sb);
-
+		data = daxfs_fault_overlay_page(info, inode, pos);
 		if (!data)
 			return VM_FAULT_SIGBUS;
 
@@ -717,13 +716,16 @@ static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 	}
 }
 
-static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
+/*
+ * Also serves as page_mkwrite: without it, the first write to a copy that
+ * a read fault mapped would reuse the copy and never reach the file.
+ */
+static vm_fault_t daxfs_dax_mkwrite(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct inode *inode = file_inode(vma->vm_file);
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
 	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
-	u64 pgoff = pos >> PAGE_SHIFT;
 	void *data;
 	unsigned long pfn;
 
@@ -733,33 +735,7 @@ static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
 	if (!info->overlay)
 		return VM_FAULT_SIGBUS;
 
-	sb_start_pagefault(inode->i_sb);
-	data = daxfs_overlay_get_page_cached(info, inode, pgoff);
-	if (!data) {
-		u64 pool_off;
-
-		data = daxfs_overlay_alloc_page(info, inode->i_ino,
-						pgoff, &pool_off);
-		if (data) {
-			size_t base_len;
-			void *base;
-			s32 pcslot = -1;
-
-			base = daxfs_base_file_data(info, inode,
-						    pos, PAGE_SIZE,
-						    &base_len, &pcslot);
-			daxfs_copy_page(data, base, base_len);
-			daxfs_pcache_put_page(info, pcslot);
-
-			data = daxfs_overlay_publish_page(info,
-				inode->i_ino, pgoff, pool_off, data);
-			if (data)
-				xa_store(&DAXFS_I(inode)->ovl_pages, pgoff,
-					 data, GFP_KERNEL);
-		}
-	}
-	sb_end_pagefault(inode->i_sb);
-
+	data = daxfs_fault_overlay_page(info, inode, pos);
 	if (!data || !IS_ALIGNED((unsigned long)data, PAGE_SIZE))
 		return VM_FAULT_SIGBUS;
 
@@ -775,7 +751,8 @@ static vm_fault_t daxfs_dax_pfn_mkwrite(struct vm_fault *vmf)
 
 static const struct vm_operations_struct daxfs_dax_vm_ops = {
 	.fault		= daxfs_dax_fault,
-	.pfn_mkwrite	= daxfs_dax_pfn_mkwrite,
+	.page_mkwrite	= daxfs_dax_mkwrite,
+	.pfn_mkwrite	= daxfs_dax_mkwrite,
 };
 
 /* Base image data never changes, so the page cache may keep a copy */

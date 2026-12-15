@@ -9,6 +9,7 @@
  * - Truncate with active mappings
  * - Fork with shared mappings
  * - MAP_PRIVATE page cache sharing and coherency with write()
+ * - MAP_SHARED writes to a page first faulted in by a read
  *
  * Usage: ./test_mmap <mountpoint> [base-file]
  *
@@ -882,6 +883,80 @@ out:
 		cleanup_file(TEST_FILE);
 }
 
+/*
+ * Test 13: a read fault on a hole maps a copy of the page, and a later
+ * write through the mapping, writable from the start or made so by
+ * mprotect(), must still reach the file
+ */
+static void test_shared_write_after_read(int use_mprotect)
+{
+	char path[256];
+	char *map;
+	char buf[8] = { 0 };
+	int fd;
+
+	TEST_START(use_mprotect ?
+		   "MAP_SHARED write after read and mprotect() reaches file" :
+		   "MAP_SHARED write after read reaches file");
+	test_path(path, sizeof(path), TEST_FILE);
+
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		TEST_FAIL("open: %s", strerror(errno));
+		return;
+	}
+	if (ftruncate(fd, PAGE_SIZE) < 0) {
+		TEST_FAIL("ftruncate: %s", strerror(errno));
+		goto out_close;
+	}
+
+	map = mmap(NULL, PAGE_SIZE,
+		   use_mprotect ? PROT_READ : PROT_READ | PROT_WRITE,
+		   MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		TEST_FAIL("mmap: %s", strerror(errno));
+		goto out_close;
+	}
+
+	if (map[0] != 0) {
+		TEST_FAIL("hole reads %#x", map[0]);
+		goto out_unmap;
+	}
+	if (use_mprotect &&
+	    mprotect(map, PAGE_SIZE, PROT_READ | PROT_WRITE) < 0) {
+		TEST_FAIL("mprotect: %s", strerror(errno));
+		goto out_unmap;
+	}
+	memcpy(map, "written", 7);
+
+	if (pread(fd, buf, 7, 0) != 7) {
+		TEST_FAIL("pread: %s", strerror(errno));
+		goto out_unmap;
+	}
+	if (memcmp(buf, "written", 7) != 0) {
+		TEST_FAIL("read() does not see the write");
+		goto out_unmap;
+	}
+
+	munmap(map, PAGE_SIZE);
+	map = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		TEST_FAIL("mmap: %s", strerror(errno));
+		goto out_close;
+	}
+	if (memcmp(map, "written", 7) != 0) {
+		TEST_FAIL("a new mapping does not see the write");
+		goto out_unmap;
+	}
+
+	TEST_PASS();
+out_unmap:
+	munmap(map, PAGE_SIZE);
+out_close:
+	close(fd);
+	cleanup_file(TEST_FILE);
+}
+
 int main(int argc, char *argv[])
 {
 	if (argc != 2 && argc != 3) {
@@ -913,6 +988,8 @@ int main(int argc, char *argv[])
 	test_mmap_readonly();
 	test_mmap_persistence();
 	test_map_private_sees_write(NULL);
+	test_shared_write_after_read(0);
+	test_shared_write_after_read(1);
 	if (base_file) {
 		test_map_private_page_cache();
 		test_map_private_sees_write(base_file);
