@@ -390,7 +390,7 @@ out:
 	kfree(pages);
 }
 
-static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
@@ -511,6 +511,22 @@ static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	inode_set_mtime_to_ts(inode,
 		inode_set_ctime_to_ts(inode, current_time(inode)));
 	return total;
+}
+
+static ssize_t daxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	ssize_t ret;
+
+	if (iocb->ki_flags & IOCB_NOWAIT) {
+		if (!inode_trylock(inode))
+			return -EAGAIN;
+	} else {
+		inode_lock(inode);
+	}
+	ret = daxfs_do_write(iocb, from);
+	inode_unlock(inode);
+	return ret;
 }
 
 static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
