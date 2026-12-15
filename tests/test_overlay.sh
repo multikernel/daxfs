@@ -556,6 +556,46 @@ test_overlay_truncate() {
     pass "Truncate via overlay"
 }
 
+# Builds the same file on the mount and in TEST_DIR, then compares them
+make_sparse() {
+    local f=$1 size=$2 at=$3
+    truncate -s "$size" "$f" &&
+        printf x | dd of="$f" bs=1 seek="$at" conv=notrunc 2>/dev/null
+}
+
+test_overlay_sparse_read() {
+    run_test "read() returns zeros for holes"
+
+    local ref="$TEST_DIR/sparse.ref"
+    make_sparse "$MNT/sparse" $((PAGE_SIZE * 3)) $((PAGE_SIZE + 7)) &&
+        make_sparse "$ref" $((PAGE_SIZE * 3)) $((PAGE_SIZE + 7)) \
+        || { fail "Sparse read" "Failed to create file"; return; }
+
+    if ! cmp "$MNT/sparse" "$ref"; then
+        fail "Sparse read" "Content differs from $ref"
+        return
+    fi
+
+    pass "read() returns zeros for holes"
+}
+
+test_overlay_extend_base_read() {
+    run_test "read() returns zeros past extended base data"
+
+    local ref="$TEST_DIR/extended.ref"
+    local size=$(stat -c %s "$SPLIT_SOURCE/largefile.bin")
+    cp "$SPLIT_SOURCE/largefile.bin" "$ref" &&
+        truncate -s $((size + PAGE_SIZE * 2)) "$MNT/largefile.bin" "$ref" \
+        || { fail "Extended base read" "Failed to extend file"; return; }
+
+    if ! cmp "$MNT/largefile.bin" "$ref"; then
+        fail "Extended base read" "Content differs from $ref"
+        return
+    fi
+
+    pass "read() returns zeros past extended base data"
+}
+
 #
 # Empty mode tests
 #
@@ -815,6 +855,8 @@ main() {
     test_overlay_symlink
     test_overlay_rename
     test_overlay_truncate
+    test_overlay_sparse_read
+    test_overlay_extend_base_read
 
     # Empty mode tests
     setup_empty

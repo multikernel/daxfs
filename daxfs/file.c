@@ -165,6 +165,15 @@ void *daxfs_base_file_data(struct daxfs_info *info,
  * ============================================================================
  */
 
+/* Called after the overlay had no page at @pos */
+static bool daxfs_is_hole(struct daxfs_info *info, struct inode *inode,
+			  loff_t pos)
+{
+	if (!info->base_inodes || !daxfs_valid_base_ino(info, inode->i_ino))
+		return true;
+	return pos >= le64_to_cpu(info->base_inodes[inode->i_ino - 1].size);
+}
+
 static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -246,8 +255,25 @@ static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 
 		src = daxfs_base_file_data(info, inode, pos, count,
 					   &chunk, &pcslot);
+		if (!src && daxfs_is_hole(info, inode, pos)) {
+			size_t zeroed;
+
+			chunk = min(count, PAGE_SIZE - offset_in_page(pos));
+			zeroed = iov_iter_zero(chunk, to);
+			pos += zeroed;
+			count -= zeroed;
+			total += zeroed;
+			if (zeroed != chunk) {
+				if (!total)
+					return -EFAULT;
+				break;
+			}
+			continue;
+		}
 		if (!src || chunk == 0) {
 			daxfs_pcache_put_page(info, pcslot);
+			if (!total)
+				return -EIO;
 			break;
 		}
 
