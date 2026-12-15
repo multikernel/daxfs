@@ -211,12 +211,9 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_blocksize = info->block_size;
 	sb->s_blocksize_bits = ilog2(info->block_size);
 
-	/* Validate overall image structure bounds (if requested) */
-	if (ctx->validate) {
-		ret = daxfs_validate_super(info);
-		if (ret)
-			goto err_unmap;
-	}
+	ret = daxfs_validate_super(info);
+	if (ret)
+		goto err_unmap;
 
 	/* Load base image if present */
 	if (le64_to_cpu(info->super->base_offset)) {
@@ -229,7 +226,7 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			le64_to_cpu(s->data_offset);
 		info->base_inode_count = le32_to_cpu(s->inode_count);
 
-		/* Validate base image structure (if requested) */
+		/* Walk every base inode (if requested) */
 		if (ctx->validate) {
 			ret = daxfs_validate_base_image(info);
 			if (ret)
