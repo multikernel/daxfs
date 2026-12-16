@@ -480,26 +480,32 @@ static uint64_t encode_time(const struct timespec *ts)
 }
 
 /* One read() returns at most 2 GB */
-static void read_file(const char *path, char *buf, size_t size)
+static int read_file(const char *path, char *buf, size_t size)
 {
 	size_t done = 0;
-	ssize_t n = 0;
 	int fd;
 
 	fd = open(path, O_RDONLY);
 	if (fd < 0) {
 		perror(path);
-		return;
+		return -1;
 	}
 	while (done < size) {
-		n = read(fd, buf + done, size - done);
-		if (n <= 0)
-			break;
+		ssize_t n = read(fd, buf + done, size - done);
+
+		if (n <= 0) {
+			if (n < 0)
+				perror(path);
+			else
+				fprintf(stderr, "%s: short read (%zu/%zu bytes)\n",
+					path, done, size);
+			close(fd);
+			return -1;
+		}
 		done += n;
 	}
-	if (n < 0)
-		perror(path);
 	close(fd);
+	return 0;
 }
 
 /*
@@ -537,8 +543,9 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
 				char fullpath[PATH_MAX * 2];
 
 				snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-				read_file(fullpath, mem + e->data_offset,
-					  e->st.st_size);
+				if (read_file(fullpath, mem + e->data_offset,
+					      e->st.st_size) < 0)
+					return -1;
 			}
 		} else if (S_ISLNK(e->st.st_mode)) {
 			char fullpath[PATH_MAX * 2];
@@ -622,8 +629,11 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
 			char fullpath[PATH_MAX * 2];
 
 			snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-			read_file(fullpath, (char *)mem + e->data_offset,
-				  e->st.st_size);
+			if (read_file(fullpath, (char *)mem + e->data_offset,
+				      e->st.st_size) < 0) {
+				munmap(mem, backing_file_size);
+				return -1;
+			}
 		}
 	}
 
@@ -726,7 +736,8 @@ static int write_split_image(void *mem, size_t mem_size, const char *src_dir,
 	super->pcache_hash_shift = htole32(calc_ilog2(pcache_slots));
 
 	/* Write base image (no sub-header) */
-	write_base_image(mem + base_offset, base_size, src_dir, true);
+	if (write_base_image(mem + base_offset, base_size, src_dir, true) < 0)
+		return -1;
 
 	/* Write overlay region */
 	write_overlay_region(mem + overlay_offset, overlay_buckets,
@@ -1195,7 +1206,8 @@ static int write_static_image(void *mem, size_t mem_size, const char *src_dir,
 	fill_super_base(super, base_offset, base_size);
 
 	/* Write embedded base image (no sub-header) */
-	write_base_image(mem + base_offset, base_size, src_dir, false);
+	if (write_base_image(mem + base_offset, base_size, src_dir, false) < 0)
+		return -1;
 
 	if (overlay_pool_size) {
 		super->overlay_offset = htole64(overlay_offset);
