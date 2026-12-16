@@ -464,6 +464,32 @@ static int write_overlay_region(void *overlay_mem, uint32_t bucket_count,
 }
 
 /*
+ * Read exactly len bytes from fd into buf. One read() returns at most
+ * MAX_RW_COUNT (about 2GiB), so loop until everything is consumed.
+ * Returns 0 on success, -1 on read error or short read.
+ */
+static int read_full(int fd, void *buf, size_t len, const char *path)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = read(fd, (char *)buf + done, len - done);
+
+		if (n < 0) {
+			perror(path);
+			return -1;
+		}
+		if (n == 0) {
+			fprintf(stderr, "%s: short read (%zu/%zu bytes)\n",
+				path, done, len);
+			return -1;
+		}
+		done += (size_t)n;
+	}
+	return 0;
+}
+
+/*
  * Unified base image writer for both static and split modes.
  * No sub-header — inode table starts at offset 0 within the base region.
  * In split mode, regular file data is not written inline.
@@ -495,36 +521,17 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
 			if (!split && !e->is_hardlink) {
 				char fullpath[PATH_MAX * 2];
 				int fd;
-				size_t done = 0;
 
 				snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
 				fd = open(fullpath, O_RDONLY);
 				if (fd < 0) {
 					perror(fullpath);
-					continue;
+					return -1;
 				}
-				/*
-				 * One read() returns at most MAX_RW_COUNT (about 2GiB), so a larger file
-				 * has to be read in a loop. Otherwise the tail keeps the zeros from the
-				 * memset above and the image looks complete while being empty.
-				 */
-				while (done < (size_t)e->st.st_size) {
-					ssize_t n = read(fd,
-							 (char *)mem + e->data_offset + done,
-							 (size_t)e->st.st_size - done);
-
-					if (n < 0) {
-						perror(fullpath);
-						break;
-					}
-					if (n == 0) {
-						fprintf(stderr,
-							"%s: short read (%zu/%zu bytes)\n",
-							fullpath, done,
-							(size_t)e->st.st_size);
-						break;
-					}
-					done += (size_t)n;
+				if (read_full(fd, (char *)mem + e->data_offset,
+					      (size_t)e->st.st_size, fullpath) < 0) {
+					close(fd);
+					return -1;
 				}
 				close(fd);
 			}
@@ -607,35 +614,19 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
 		if (S_ISREG(e->st.st_mode) && !e->is_hardlink && e->st.st_size > 0) {
 			char fullpath[PATH_MAX * 2];
 			int src_fd;
-			size_t done = 0;
 
 			snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
 			src_fd = open(fullpath, O_RDONLY);
 			if (src_fd < 0) {
 				perror(fullpath);
-				continue;
+				munmap(mem, backing_file_size);
+				return -1;
 			}
-			/*
-			 * One read() is capped at about 2GiB, so read large files in a loop
-			 * (see write_base_image).
-			 */
-			while (done < (size_t)e->st.st_size) {
-				ssize_t n = read(src_fd,
-						 (char *)mem + e->data_offset + done,
-						 (size_t)e->st.st_size - done);
-
-				if (n < 0) {
-					perror(fullpath);
-					break;
-				}
-				if (n == 0) {
-					fprintf(stderr,
-						"%s: short read (%zu/%zu bytes)\n",
-						fullpath, done,
-						(size_t)e->st.st_size);
-					break;
-				}
-				done += (size_t)n;
+			if (read_full(src_fd, (char *)mem + e->data_offset,
+				      (size_t)e->st.st_size, fullpath) < 0) {
+				close(src_fd);
+				munmap(mem, backing_file_size);
+				return -1;
 			}
 			close(src_fd);
 		}
@@ -740,7 +731,8 @@ static int write_split_image(void *mem, size_t mem_size, const char *src_dir,
 	super->pcache_hash_shift = htole32(calc_ilog2(pcache_slots));
 
 	/* Write base image (no sub-header) */
-	write_base_image(mem + base_offset, base_size, src_dir, true);
+	if (write_base_image(mem + base_offset, base_size, src_dir, true) < 0)
+		return -1;
 
 	/* Write overlay region */
 	write_overlay_region(mem + overlay_offset, overlay_buckets,
@@ -1190,7 +1182,8 @@ static int write_static_image(void *mem, size_t mem_size, const char *src_dir,
 	/* overlay_offset, overlay_size, pcache fields all zero */
 
 	/* Write embedded base image (no sub-header) */
-	write_base_image(mem + base_offset, base_size, src_dir, false);
+	if (write_base_image(mem + base_offset, base_size, src_dir, false) < 0)
+		return -1;
 
 	printf("Image layout (static):\n");
 	printf("  Superblock:    0x%x - 0x%x\n", 0, block_size);
