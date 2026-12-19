@@ -330,9 +330,24 @@ static void daxfs_free_fc(struct fs_context *fc)
 	}
 }
 
+/*
+ * Where the image lives and how it is cached is fixed at mount, so the
+ * options a remount repeats are taken and ignored.
+ */
+static int daxfs_reconfigure(struct fs_context *fc)
+{
+	struct daxfs_info *info = DAXFS_SB(fc->root->d_sb);
+
+	if ((fc->sb_flags_mask & SB_RDONLY) && !(fc->sb_flags & SB_RDONLY) &&
+	    !info->overlay)
+		return invalfc(fc, "image has no overlay, it stays read-only");
+	return 0;
+}
+
 static const struct fs_context_operations daxfs_context_ops = {
 	.parse_param	= daxfs_parse_param,
 	.get_tree	= daxfs_get_tree,
+	.reconfigure	= daxfs_reconfigure,
 	.free		= daxfs_free_fc,
 };
 
