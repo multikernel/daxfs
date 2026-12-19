@@ -143,6 +143,7 @@ extern const struct inode_operations daxfs_file_inode_ops;
 extern const struct file_operations daxfs_file_ops;
 extern const struct address_space_operations daxfs_aops;
 extern long daxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+extern int daxfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 
 /* file.c - base image data access */
 extern void *daxfs_base_file_data(struct daxfs_info *info,

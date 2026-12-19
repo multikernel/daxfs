@@ -591,5 +591,6 @@ const struct file_operations daxfs_dir_ops = {
 	.iterate_shared	= daxfs_iterate,
 	.read		= generic_read_dir,
 	.llseek		= generic_file_llseek,
+	.fsync		= daxfs_fsync,
 	.unlocked_ioctl	= daxfs_ioctl,
 };

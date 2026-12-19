@@ -1011,8 +1011,7 @@ const struct address_space_operations daxfs_aops = {
 	.migrate_folio	= filemap_migrate_folio,
 };
 
-static int daxfs_fsync(struct file *file, loff_t start, loff_t end,
-		       int datasync)
+int daxfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct daxfs_info *info = DAXFS_SB(file_inode(file)->i_sb);
 
