@@ -413,10 +413,6 @@ static int daxfs_show_options(struct seq_file *m, struct dentry *root)
 	if (info->phys_addr)
 		seq_printf(m, ",phys=0x%llx", (unsigned long long)info->phys_addr);
 	seq_printf(m, ",size=%zu", info->size);
-	if (info->overlay)
-		seq_puts(m, ",overlay");
-	if (info->export_mode)
-		seq_puts(m, ",export");
 	return 0;
 }
 
