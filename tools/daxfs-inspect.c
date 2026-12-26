@@ -415,12 +415,15 @@ static int cmd_overlay(void)
 		struct daxfs_overlay_bucket *b = bucket_base +
 			i * sizeof(struct daxfs_overlay_bucket);
 		uint64_t state_key = le64_to_cpu(b->state_key);
-		uint64_t value = le64_to_cpu(b->value);
+		uint64_t raw_value = le64_to_cpu(b->value);
+		uint64_t value = DAXFS_OVL_VALUE_OFF(raw_value);
 
 		if (DAXFS_OVL_STATE(state_key) != DAXFS_OVL_USED)
 			continue;
 
 		used_buckets++;
+		if (raw_value == DAXFS_OVL_VALUE_UNSET)
+			continue;
 
 		/*
 		 * Classify entry. INODE/DIRLIST keys have unique

@@ -729,6 +729,33 @@ test_empty_readdir() {
     pass "Readdir on empty-mode filesystem"
 }
 
+test_empty_parallel_create() {
+    run_test "Parallel creates keep entries apart"
+
+    local workers=8 files=500 w i bad=0
+
+    for w in $(seq $workers); do
+        mkdir "$MNT/par$w" || { fail "Parallel create" "mkdir failed"; return; }
+    done
+    for w in $(seq $workers); do
+        (for i in $(seq $files); do echo "$w $i" > "$MNT/par$w/$i"; done) &
+    done
+    wait
+
+    for w in $(seq $workers); do
+        for i in $(seq $files); do
+            [ "$(< "$MNT/par$w/$i")" = "$w $i" ] || bad=$((bad + 1))
+        done
+    done 2>/dev/null
+
+    if [ "$bad" -ne 0 ]; then
+        fail "Parallel create" "$bad of $((workers * files)) files are wrong"
+        return
+    fi
+
+    pass "Parallel creates keep entries apart"
+}
+
 #
 # Inspect tests
 #
@@ -916,6 +943,7 @@ main() {
     test_empty_create
     test_empty_write
     test_empty_readdir
+    test_empty_parallel_create
 
     # Inspect tests
     setup_inspect

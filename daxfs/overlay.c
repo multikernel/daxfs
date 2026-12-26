@@ -83,11 +83,6 @@ static void *overlay_pool_ptr(struct daxfs_overlay *ovl, u64 pool_off,
 /*
  * Lookup a key in the hash table.
  * Returns pointer to pool entry, or NULL if not found.
- *
- * The smp_rmb() after matching a key pairs with the smp_wmb() in
- * overlay_insert() that precedes the CAS publishing the key.
- * This ensures we see the value that was written before the key
- * became visible.
  */
 static void *overlay_lookup(struct daxfs_overlay *ovl, struct daxfs_info *info,
 			    u64 key)
@@ -104,11 +99,16 @@ static void *overlay_lookup(struct daxfs_overlay *ovl, struct daxfs_info *info,
 			return NULL;	/* Empty slot — key doesn't exist */
 
 		if (DAXFS_OVL_KEY(sk) == key) {
-			u64 pool_off;
+			u64 val = daxfs_load_once64(ovl->mem_model, &b->value);
 
-			daxfs_observe_fence(ovl->mem_model); /* pair publish in insert */
-			pool_off = daxfs_load_once64(ovl->mem_model, &b->value);
-			return overlay_pool_ptr(ovl, pool_off, 1);
+			/* Claimed, but the insert has not completed yet */
+			if (val == DAXFS_OVL_VALUE_UNSET)
+				return NULL;
+
+			/* Pairs with the CAS on value in overlay_insert() */
+			daxfs_observe_fence(ovl->mem_model);
+			return overlay_pool_ptr(ovl, DAXFS_OVL_VALUE_OFF(val),
+						1);
 		}
 	}
 
@@ -116,87 +116,51 @@ static void *overlay_lookup(struct daxfs_overlay *ovl, struct daxfs_info *info,
 }
 
 /*
- * Insert a key into the hash table.
- * CAS FREE→USED on the first empty bucket in the probe chain.
+ * Insert a key into the hash table, in two steps:
  *
- * If old_value is non-NULL and the key already exists, the previous
- * pool offset is written there so the caller can recycle it.
+ *   1. CAS state_key FREE→USED to claim the first empty bucket in the
+ *      probe chain. The value stays unset, which lookups take for absent.
+ *   2. CAS value from unset to the entry. This is what publishes it.
  *
- * If replace is true and key exists, CAS-update the value field
- * (atomically capturing old value). If replace is false and key
- * exists, leave the value untouched and return -EEXIST.
+ * Only a bucket's own key ever writes its value, so inserts of different
+ * keys that race for a bucket cannot mix up their entries. Any insert of
+ * the key can do step 2, so a kernel that dies between the steps blocks
+ * nobody.
  *
- * Returns 0 on success, -ENOSPC if table full, -EEXIST if key
- * exists and replace is false.
+ * If the key already has a value, replace it if @replace is true, or leave
+ * it alone and return -EEXIST. Returns -ENOSPC if the table is full.
  */
 static int overlay_insert(struct daxfs_overlay *ovl, u64 key, u64 pool_offset,
-			  u64 *old_value, bool replace)
+			  bool replace)
 {
+	u64 new_sk = DAXFS_OVL_MAKE(DAXFS_OVL_USED, key);
+	u64 new_val = DAXFS_OVL_VALUE_MAKE(pool_offset);
 	u32 idx = (u32)(key & ovl->bucket_mask);
 	u32 i;
-
-	if (old_value)
-		*old_value = (u64)-1;
 
 	for (i = 0; i < ovl->bucket_count; i++) {
 		u32 probe = (idx + i) & ovl->bucket_mask;
 		struct daxfs_overlay_bucket *b = &ovl->buckets[probe];
 		u64 sk = bucket_read(ovl, b);
+		u64 old, val = DAXFS_OVL_VALUE_UNSET;
 
 		if (DAXFS_OVL_STATE(sk) == DAXFS_OVL_FREE) {
-			u64 new_sk = DAXFS_OVL_MAKE(DAXFS_OVL_USED, key);
-			u64 old;
-
-			/*
-			 * Write value BEFORE publishing the key via CAS.
-			 * This is safe on a FREE bucket: no reader ever
-			 * examines the value of a FREE slot. If our CAS
-			 * fails (another CPU claimed this slot), the
-			 * spurious value write is harmless — the winner
-			 * will overwrite it with their own value before
-			 * their CAS, and readers only access value after
-			 * seeing USED state with a matching key.
-			 *
-			 * The smp_wmb() ensures the value store is visible
-			 * to all CPUs before the CAS publishes the key.
-			 * Paired with smp_rmb() in overlay_lookup().
-			 */
-			daxfs_store_once64(ovl->mem_model, &b->value, pool_offset);
-			daxfs_publish_fence(ovl->mem_model);
-
 			old = bucket_cmpxchg(ovl, b, sk, new_sk);
-			if (old != sk) {
-				/* Raced — re-check this slot */
-				i--;
-				continue;
-			}
-			return 0;
+			sk = old == sk ? new_sk : old;
 		}
 
-		if (DAXFS_OVL_KEY(sk) == key) {
-			u64 cur_val;
+		if (sk != new_sk)
+			continue;
 
-			daxfs_observe_fence(ovl->mem_model);
-			cur_val = daxfs_load_once64(ovl->mem_model, &b->value);
-
-			if (!replace) {
-				if (old_value)
-					*old_value = cur_val;
+		/* The entry must be visible before the value that leads to it */
+		daxfs_publish_fence(ovl->mem_model);
+		while ((old = daxfs_cas64(ovl->mem_model, &b->value,
+					  val, new_val)) != val) {
+			if (!replace)
 				return -EEXIST;
-			}
-
-			/* CAS-update value to avoid double-free races */
-			while (daxfs_cas64(ovl->mem_model, &b->value,
-					   cur_val, pool_offset) != cur_val) {
-				cur_val = daxfs_load_once64(ovl->mem_model,
-							   &b->value);
-			}
-
-			if (old_value)
-				*old_value = cur_val;
-			daxfs_publish_fence(ovl->mem_model);
-			return 0;
+			val = old;
 		}
+		return 0;
 	}
 
 	pr_warn_ratelimited("daxfs: overlay hash table full (%u buckets); increase -B at mkfs\n",
@@ -499,7 +463,7 @@ int daxfs_overlay_set_inode(struct daxfs_info *info, u64 ino,
 	*dst = *ie;
 	daxfs_publish_fence(ovl->mem_model);
 
-	ret = overlay_insert(ovl, key, pool_off, NULL, true);
+	ret = overlay_insert(ovl, key, pool_off, true);
 	if (ret)
 		return ret;
 
@@ -594,7 +558,7 @@ void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,
 	/* Ensure page data is globally visible before publishing key */
 	daxfs_publish_fence(ovl->mem_model);
 
-	ret = overlay_insert(ovl, key, pool_off, NULL, false);
+	ret = overlay_insert(ovl, key, pool_off, false);
 	if (ret == -EEXIST) {
 		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DATA);
 		return overlay_lookup(ovl, info, key);
@@ -845,7 +809,7 @@ static struct daxfs_ovl_dirlist_entry *overlay_get_dirlist(
 		dl->first = cpu_to_le64(DAXFS_OVL_NO_NEXT);
 		daxfs_publish_fence(ovl->mem_model);
 
-		ret = overlay_insert(ovl, key, pool_off, NULL, false);
+		ret = overlay_insert(ovl, key, pool_off, false);
 		if (ret == -EEXIST) {
 			/*
 			 * Another host created it concurrently.
@@ -940,7 +904,7 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
 						 &existing);
 	} else {
 		/* Key absent: try to become the bucket owner for it. */
-		ret = overlay_insert(ovl, key, pool_off, NULL, false);
+		ret = overlay_insert(ovl, key, pool_off, false);
 		if (ret == -EEXIST) {
 			/* Another host owns the key now; append-if-unique. */
 			head = overlay_lookup(ovl, info, key);
@@ -1026,7 +990,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
 						 name, name_len, pool_off,
 						 &existing);
 	} else {
-		ret = overlay_insert(ovl, key, pool_off, NULL, false);
+		ret = overlay_insert(ovl, key, pool_off, false);
 		if (ret == -EEXIST) {
 			/* Concurrent insert — append-if-unique to their chain. */
 			head = overlay_lookup(ovl, info, key);
