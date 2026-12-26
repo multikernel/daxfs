@@ -150,7 +150,7 @@ hash table on DAX memory. Multiple kernels or CXL hosts can write concurrently w
 no locks.
 
 - **Open addressing** with linear probing, 16-byte buckets
-- **Atomic insert** via `cmpxchg` on bucket's `state_key` field (FREE→USED)
+- **Atomic insert** via `cmpxchg` on bucket's `state_key` field (FREE→USED), then on `value` to publish the entry
 - **Bump allocator** for pool entries (atomic fetch-and-add on `pool_alloc`)
 - **Entry types**: inode metadata, data pages (4KB COW), directory entries with tombstone deletion
 

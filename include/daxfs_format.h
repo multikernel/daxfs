@@ -117,15 +117,15 @@ struct daxfs_dirent {
  * Hash Overlay (CAS-based, lock-free writes for multi-kernel access)
  * ============================================================================
  *
- * Open-addressing hash table on DAX memory. Each bucket is 16 bytes
- * so cmpxchg16b can atomically update state + key + value.
+ * Open-addressing hash table on DAX memory. A bucket is claimed by a
+ * cmpxchg on state_key, then its entry is published by one on value.
  *
  * Pool entries are bump-allocated from a contiguous region after
  * the bucket array.
  */
 
 #define DAXFS_OVERLAY_MAGIC	0x6f766c79	/* "ovly" */
-#define DAXFS_OVERLAY_VERSION	2
+#define DAXFS_OVERLAY_VERSION	3
 
 /* Entry types stored in pool */
 #define DAXFS_OVL_INODE		1
@@ -151,7 +151,7 @@ struct daxfs_dirent {
  */
 struct daxfs_overlay_bucket {
 	__le64 state_key;	/* CAS target: bit0=USED, bits[63:1]=key */
-	__le64 value;		/* Pool offset of entry */
+	__le64 value;		/* CAS target: bit0=SET, rest=pool offset */
 };
 
 #define DAXFS_OVL_FREE		0
@@ -160,6 +160,14 @@ struct daxfs_overlay_bucket {
 #define DAXFS_OVL_STATE(v)	((v) & 1)
 #define DAXFS_OVL_KEY(v)	((v) >> 1)
 #define DAXFS_OVL_MAKE(state, key)	(((key) << 1) | (state))
+
+/*
+ * A claimed bucket has no entry until its value is set. Pool offsets are
+ * 8-byte aligned, so bit 0 tells offset 0 from no value.
+ */
+#define DAXFS_OVL_VALUE_UNSET		0
+#define DAXFS_OVL_VALUE_MAKE(off)	((off) | 1)
+#define DAXFS_OVL_VALUE_OFF(v)		((v) & ~(__u64)1)
 
 /*
  * Key encoding (63 bits):
