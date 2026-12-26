@@ -583,7 +583,7 @@ static int pcache_register_export_dir(struct daxfs_info *info,
 		if (S_ISREG(mode)) {
 			struct file *f;
 
-			f = filp_open(child_path, O_RDONLY, 0);
+			f = filp_open(child_path, O_RDONLY | O_LARGEFILE, 0);
 			if (IS_ERR(f)) {
 				pr_warn("daxfs: export: cannot open '%s': %ld\n",
 					child_path, PTR_ERR(f));
@@ -657,7 +657,7 @@ int daxfs_pcache_add_backing(struct daxfs_info *info, u64 ino,
 	if (!pc)
 		return -EINVAL;
 
-	f = filp_open(path, O_RDONLY, 0);
+	f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
 	if (IS_ERR(f)) {
 		pr_err("daxfs: failed to open backing file '%s': %ld\n",
 		       path, PTR_ERR(f));
@@ -738,7 +738,7 @@ int daxfs_pcache_init(struct daxfs_info *info, const char *backing_path)
 		struct file *f;
 		int ret;
 
-		f = filp_open(backing_path, O_RDONLY, 0);
+		f = filp_open(backing_path, O_RDONLY | O_LARGEFILE, 0);
 		if (IS_ERR(f)) {
 			int err = PTR_ERR(f);
 
