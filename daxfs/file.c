@@ -15,11 +15,11 @@
 #include "daxfs.h"
 
 /*
- * Re-read i_size from the overlay inode (shared DAX memory) so that
- * cross-host writes that extend a file become visible immediately.
- * This is cheap — one pointer dereference into DAX memory.
+ * Re-read i_size and times from the overlay inode (shared DAX memory) so
+ * that cross-host writes to a file become visible immediately.
+ * This is cheap: one pointer dereference into DAX memory.
  */
-static void daxfs_refresh_isize(struct inode *inode, struct daxfs_info *info)
+static void daxfs_refresh_inode(struct inode *inode, struct daxfs_info *info)
 {
 	struct daxfs_ovl_inode_entry *oie;
 
@@ -34,6 +34,10 @@ static void daxfs_refresh_isize(struct inode *inode, struct daxfs_info *info)
 			i_size_write(inode, ovl_size);
 			daxfs_update_blocks(inode);
 		}
+		inode_set_mtime_to_ts(inode,
+			daxfs_decode_time(READ_ONCE(oie->mtime)));
+		inode_set_ctime_to_ts(inode,
+			daxfs_decode_time(READ_ONCE(oie->ctime)));
 	}
 }
 
@@ -404,6 +408,7 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	struct daxfs_ovl_inode_entry *oie;
 	loff_t pos;
 	size_t len;
 	size_t total = 0;
@@ -421,6 +426,10 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		return ret;
+
+	oie = daxfs_copy_up_inode(inode);
+	if (IS_ERR(oie))
+		return PTR_ERR(oie);
 
 	len = ret;
 	pos = iocb->ki_pos;
@@ -501,25 +510,19 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 
 	/* Update inode size if extending */
 	if (pos > inode->i_size) {
-		struct daxfs_ovl_inode_entry *oie;
-
 		inode->i_size = pos;
 		daxfs_update_blocks(inode);
-		oie = daxfs_overlay_get_inode(info, inode->i_ino);
-		if (oie) {
-			/*
-			 * Atomic field update: only touch size, not other
-			 * fields. Avoids lost-update race where a concurrent
-			 * setattr (mode/uid/gid change) gets overwritten.
-			 */
-			WRITE_ONCE(oie->size, cpu_to_le64(pos));
-			smp_wmb();
-		}
+		/*
+		 * Atomic field update: only touch size, not other
+		 * fields. Avoids lost-update race where a concurrent
+		 * setattr (mode/uid/gid change) gets overwritten.
+		 */
+		WRITE_ONCE(oie->size, cpu_to_le64(pos));
+		smp_wmb();
 	}
 
 	iocb->ki_pos = pos;
-	inode_set_mtime_to_ts(inode,
-		inode_set_ctime_to_ts(inode, current_time(inode)));
+	daxfs_touch(inode, ATTR_MTIME | ATTR_CTIME);
 	return total;
 }
 
@@ -625,13 +628,12 @@ static void daxfs_zero_overlay(struct daxfs_info *info, struct inode *inode,
 	daxfs_overlay_zero_pages(info, inode->i_ino, pgoff, end);
 }
 
-static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
-			 struct iattr *attr)
+int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+		  struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
-	struct daxfs_ovl_inode_entry ie;
-	struct daxfs_ovl_inode_entry *existing;
+	struct daxfs_ovl_inode_entry *oie;
 	loff_t old_size = i_size_read(inode);
 	int drop_base = 0;
 	int ret;
@@ -647,53 +649,45 @@ static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		drop_base = daxfs_copy_up_base(info, inode, attr->ia_size);
 		if (drop_base < 0)
 			return drop_base;
+
+		/* truncate() leaves the times to the filesystem */
+		if (attr->ia_size != old_size &&
+		    !(attr->ia_valid & (ATTR_MTIME | ATTR_CTIME))) {
+			attr->ia_mtime = attr->ia_ctime = current_time(inode);
+			attr->ia_valid |= ATTR_MTIME | ATTR_CTIME;
+		}
 	}
 
 	/*
-	 * If overlay inode exists, update individual fields in-place.
+	 * Update individual fields of the overlay inode in-place.
 	 * Each WRITE_ONCE is atomic for its field width, so concurrent
 	 * setattr calls touching different fields won't clobber each other.
 	 */
-	existing = daxfs_overlay_get_inode(info, inode->i_ino);
-	if (existing) {
-		/* Another host may have extended the file past our i_size */
-		old_size = max_t(loff_t, old_size,
-				 le64_to_cpu(READ_ONCE(existing->size)));
-		if (drop_base)
-			WRITE_ONCE(existing->flags, cpu_to_le32(
-				le32_to_cpu(READ_ONCE(existing->flags)) |
-				DAXFS_OVL_INODE_NO_BASE));
-		if (attr->ia_valid & ATTR_SIZE)
-			WRITE_ONCE(existing->size, cpu_to_le64(attr->ia_size));
-		if (attr->ia_valid & ATTR_MODE)
-			WRITE_ONCE(existing->mode, cpu_to_le32(attr->ia_mode));
-		if (attr->ia_valid & ATTR_UID)
-			WRITE_ONCE(existing->uid, cpu_to_le32(
-				from_kuid(&init_user_ns, attr->ia_uid)));
-		if (attr->ia_valid & ATTR_GID)
-			WRITE_ONCE(existing->gid, cpu_to_le32(
-				from_kgid(&init_user_ns, attr->ia_gid)));
-		smp_wmb();
-	} else {
-		/* No overlay inode yet — create from VFS state + changes */
-		ie.type = cpu_to_le32(DAXFS_OVL_INODE);
-		ie.mode = cpu_to_le32((attr->ia_valid & ATTR_MODE) ?
-			attr->ia_mode : inode->i_mode);
-		ie.uid = cpu_to_le32(from_kuid(&init_user_ns,
-			(attr->ia_valid & ATTR_UID) ?
-			attr->ia_uid : inode->i_uid));
-		ie.gid = cpu_to_le32(from_kgid(&init_user_ns,
-			(attr->ia_valid & ATTR_GID) ?
-			attr->ia_gid : inode->i_gid));
-		ie.size = cpu_to_le64((attr->ia_valid & ATTR_SIZE) ?
-			attr->ia_size : inode->i_size);
-		ie.nlink = cpu_to_le32(inode->i_nlink);
-		ie.flags = cpu_to_le32(drop_base ? DAXFS_OVL_INODE_NO_BASE : 0);
+	oie = daxfs_copy_up_inode(inode);
+	if (IS_ERR(oie))
+		return PTR_ERR(oie);
 
-		ret = daxfs_overlay_set_inode(info, inode->i_ino, &ie);
-		if (ret)
-			return ret;
-	}
+	/* Another host may have extended the file past our i_size */
+	old_size = max_t(loff_t, old_size, le64_to_cpu(READ_ONCE(oie->size)));
+	if (drop_base)
+		WRITE_ONCE(oie->flags, cpu_to_le32(
+			le32_to_cpu(READ_ONCE(oie->flags)) |
+			DAXFS_OVL_INODE_NO_BASE));
+	if (attr->ia_valid & ATTR_SIZE)
+		WRITE_ONCE(oie->size, cpu_to_le64(attr->ia_size));
+	if (attr->ia_valid & ATTR_MODE)
+		WRITE_ONCE(oie->mode, cpu_to_le32(attr->ia_mode));
+	if (attr->ia_valid & ATTR_UID)
+		WRITE_ONCE(oie->uid, cpu_to_le32(
+			from_kuid(&init_user_ns, attr->ia_uid)));
+	if (attr->ia_valid & ATTR_GID)
+		WRITE_ONCE(oie->gid, cpu_to_le32(
+			from_kgid(&init_user_ns, attr->ia_gid)));
+	if (attr->ia_valid & ATTR_MTIME)
+		WRITE_ONCE(oie->mtime, daxfs_encode_time(attr->ia_mtime));
+	if (attr->ia_valid & ATTR_CTIME)
+		WRITE_ONCE(oie->ctime, daxfs_encode_time(attr->ia_ctime));
+	smp_wmb();
 
 	/*
 	 * setattr_copy() does not handle ATTR_SIZE — the filesystem
@@ -1021,7 +1015,7 @@ int daxfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 
 static int daxfs_file_open(struct inode *inode, struct file *file)
 {
-	daxfs_refresh_isize(inode, DAXFS_SB(inode->i_sb));
+	daxfs_refresh_inode(inode, DAXFS_SB(inode->i_sb));
 	return 0;
 }
 
@@ -1036,18 +1030,24 @@ const struct file_operations daxfs_file_ops = {
 	.unlocked_ioctl	= daxfs_ioctl,
 };
 
-static int daxfs_getattr(struct mnt_idmap *idmap,
-			 const struct path *path, struct kstat *stat,
-			 u32 request_mask, unsigned int query_flags)
+int daxfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+		  struct kstat *stat, u32 request_mask,
+		  unsigned int query_flags)
 {
 	struct inode *inode = d_inode(path->dentry);
 
-	daxfs_refresh_isize(inode, DAXFS_SB(inode->i_sb));
+	daxfs_refresh_inode(inode, DAXFS_SB(inode->i_sb));
 	generic_fillattr(idmap, request_mask, inode, stat);
 	return 0;
 }
 
 const struct inode_operations daxfs_file_inode_ops = {
+	.getattr	= daxfs_getattr,
+	.setattr	= daxfs_setattr,
+};
+
+const struct inode_operations daxfs_symlink_inode_ops = {
+	.get_link	= simple_get_link,
 	.getattr	= daxfs_getattr,
 	.setattr	= daxfs_setattr,
 };

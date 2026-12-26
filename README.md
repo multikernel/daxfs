@@ -195,7 +195,7 @@ Defined in `include/daxfs_format.h` (version 8).
 **Overlay** (hash table):
 - Header (4KB): magic, bucket count, pool offsets, atomic counters
 - Bucket array: `bucket_count × 16` bytes, open addressing
-- Pool: variable-size entries (inodes 32B, data pages 4104B, dirents ~280B)
+- Pool: variable-size entries (inodes 48B, data pages 4104B, dirents ~280B)
 
 **Page cache**:
 - Header (4KB): magic, slot count, offsets, pending counter
@@ -216,6 +216,7 @@ DAXFS uses a flat directory format designed for safe handling of untrusted image
 ## Limitations
 
 - No mknod support (device nodes, FIFOs, sockets not supported)
+- Access times are not stored, and writes through a shared mapping do not update the modification time
 - Filename max 255 characters (matches VFS NAME_MAX)
 - Overlay pool entries are recycled via per-type free lists, but the pool itself is not compacted
 - Files are limited to about 1G pages (4TB with 4KB pages) on images with an overlay or a page cache; in split mode the limit applies to the whole backing file

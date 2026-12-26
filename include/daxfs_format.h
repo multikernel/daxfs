@@ -95,7 +95,10 @@ struct daxfs_base_inode {
 	__le64 size;		/* Size in bytes (see above) */
 	__le64 data_offset;	/* Offset to data (relative to base) */
 	__le32 nlink;		/* Link count */
-	__u8   reserved[28];	/* Pad to DAXFS_INODE_SIZE (64 bytes) */
+	__le32 reserved0;
+	__le64 mtime;		/* Signed ns since the epoch */
+	__le64 ctime;		/* Signed ns since the epoch */
+	__u8   reserved[8];	/* Pad to DAXFS_INODE_SIZE (64 bytes) */
 };
 
 /*
@@ -125,7 +128,7 @@ struct daxfs_dirent {
  */
 
 #define DAXFS_OVERLAY_MAGIC	0x6f766c79	/* "ovly" */
-#define DAXFS_OVERLAY_VERSION	6
+#define DAXFS_OVERLAY_VERSION	7
 
 /* Entry types, stored in keys and in pool entries other than data pages */
 #define DAXFS_OVL_INODE		1
@@ -268,6 +271,12 @@ struct daxfs_ovl_inode_entry {
 	__le64 size;
 	__le32 nlink;
 	__le32 flags;
+	/*
+	 * Signed ns since the epoch, in one word each so that another kernel
+	 * never sees half an update.
+	 */
+	__le64 mtime;
+	__le64 ctime;
 };
 
 /*

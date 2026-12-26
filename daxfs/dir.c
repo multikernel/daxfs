@@ -147,8 +147,10 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	ie.size = cpu_to_le64(0);
 	ie.nlink = cpu_to_le32(1);
 	ie.flags = 0;
+	ie.mtime = daxfs_encode_time(current_time(dir));
+	ie.ctime = ie.mtime;
 
-	ret = daxfs_overlay_set_inode(info, new_ino, &ie);
+	ret = daxfs_overlay_insert_inode(info, new_ino, &ie);
 	if (ret)
 		return ret;
 
@@ -164,8 +166,7 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
-	inode_set_mtime_to_ts(dir,
-		inode_set_ctime_to_ts(dir, current_time(dir)));
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 
 	d_instantiate(dentry, inode);
 	return 0;
@@ -197,8 +198,10 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	ie.size = cpu_to_le64(0);
 	ie.nlink = cpu_to_le32(2);	/* . and parent link */
 	ie.flags = 0;
+	ie.mtime = daxfs_encode_time(current_time(dir));
+	ie.ctime = ie.mtime;
 
-	ret = daxfs_overlay_set_inode(info, new_ino, &ie);
+	ret = daxfs_overlay_insert_inode(info, new_ino, &ie);
 	if (ret)
 		return ret;
 
@@ -214,8 +217,7 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 		return PTR_ERR(inode);
 
 	inc_nlink(dir);
-	inode_set_mtime_to_ts(dir,
-		inode_set_ctime_to_ts(dir, current_time(dir)));
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 
 	d_instantiate(dentry, inode);
 	return 0;
@@ -274,9 +276,12 @@ static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 		}
 	}
 
-	inode_set_ctime_current(inode);
-	inode_set_mtime_to_ts(dir,
-		inode_set_ctime_to_ts(dir, current_time(dir)));
+	/* Do not spend an overlay entry on a base inode that is going away */
+	if (inode->i_nlink)
+		daxfs_touch(inode, ATTR_CTIME);
+	else
+		inode_set_ctime_current(inode);
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 
 	return 0;
 }
@@ -353,8 +358,10 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 	ie.size = cpu_to_le64(target_len);
 	ie.nlink = cpu_to_le32(1);
 	ie.flags = 0;
+	ie.mtime = daxfs_encode_time(current_time(dir));
+	ie.ctime = ie.mtime;
 
-	ret = daxfs_overlay_set_inode(info, new_ino, &ie);
+	ret = daxfs_overlay_insert_inode(info, new_ino, &ie);
 	if (ret)
 		return ret;
 
@@ -384,8 +391,7 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
-	inode_set_mtime_to_ts(dir,
-		inode_set_ctime_to_ts(dir, current_time(dir)));
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 
 	d_instantiate(dentry, inode);
 	return 0;
@@ -422,25 +428,11 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
 	new_nlink = inode->i_nlink + 1;
 
 	/* Persist the bumped link count in the overlay inode entry. */
-	existing = daxfs_overlay_get_inode(info, inode->i_ino);
-	if (existing) {
-		WRITE_ONCE(existing->nlink, cpu_to_le32(new_nlink));
-		smp_wmb();
-	} else {
-		struct daxfs_ovl_inode_entry ie;
-
-		ie.type = cpu_to_le32(DAXFS_OVL_INODE);
-		ie.mode = cpu_to_le32(inode->i_mode);
-		ie.uid = cpu_to_le32(from_kuid(&init_user_ns, inode->i_uid));
-		ie.gid = cpu_to_le32(from_kgid(&init_user_ns, inode->i_gid));
-		ie.size = cpu_to_le64(inode->i_size);
-		ie.nlink = cpu_to_le32(new_nlink);
-		ie.flags = 0;
-
-		ret = daxfs_overlay_set_inode(info, inode->i_ino, &ie);
-		if (ret)
-			return ret;
-	}
+	existing = daxfs_copy_up_inode(inode);
+	if (IS_ERR(existing))
+		return PTR_ERR(existing);
+	WRITE_ONCE(existing->nlink, cpu_to_le32(new_nlink));
+	smp_wmb();
 
 	/* New name -> same inode number. */
 	ret = daxfs_overlay_create_dirent(info, dir->i_ino, inode->i_ino,
@@ -449,18 +441,14 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
 					  dentry->d_name.len);
 	if (ret) {
 		/* Roll back the link-count bump on failure. */
-		existing = daxfs_overlay_get_inode(info, inode->i_ino);
-		if (existing) {
-			WRITE_ONCE(existing->nlink, cpu_to_le32(new_nlink - 1));
-			smp_wmb();
-		}
+		WRITE_ONCE(existing->nlink, cpu_to_le32(new_nlink - 1));
+		smp_wmb();
 		return ret;
 	}
 
 	inc_nlink(inode);
-	inode_set_ctime_current(inode);
-	inode_set_mtime_to_ts(dir,
-		inode_set_ctime_to_ts(dir, current_time(dir)));
+	daxfs_touch(inode, ATTR_CTIME);
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 
 	ihold(inode);
 	d_instantiate(dentry, inode);
@@ -512,13 +500,10 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	if (ret)
 		return ret;
 
-	inode_set_ctime_current(inode);
-	inode_set_mtime_to_ts(old_dir,
-		inode_set_ctime_to_ts(old_dir, current_time(old_dir)));
-	if (new_dir != old_dir) {
-		inode_set_mtime_to_ts(new_dir,
-			inode_set_ctime_to_ts(new_dir, current_time(new_dir)));
-	}
+	daxfs_touch(inode, ATTR_CTIME);
+	daxfs_touch(old_dir, ATTR_MTIME | ATTR_CTIME);
+	if (new_dir != old_dir)
+		daxfs_touch(new_dir, ATTR_MTIME | ATTR_CTIME);
 
 	return 0;
 }
@@ -591,6 +576,8 @@ const struct inode_operations daxfs_dir_inode_ops = {
 	.rmdir		= daxfs_rmdir,
 	.rename		= daxfs_rename,
 	.symlink	= daxfs_symlink,
+	.getattr	= daxfs_getattr,
+	.setattr	= daxfs_setattr,
 };
 
 const struct file_operations daxfs_dir_ops = {

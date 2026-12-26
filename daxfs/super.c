@@ -158,6 +158,9 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_fs_info = info;
 	info->sb = sb;
 	sb->s_time_gran = 1;
+	/* Times are stored as signed 64-bit nanoseconds */
+	sb->s_time_min = div_s64(S64_MIN, NSEC_PER_SEC) + 1;
+	sb->s_time_max = div_s64(S64_MAX, NSEC_PER_SEC) - 1;
 
 	/*
 	 * The alloc_super() default is MAX_NON_LFS (2 GiB), which caps llseek

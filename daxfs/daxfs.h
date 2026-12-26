@@ -140,9 +140,15 @@ extern const struct file_operations daxfs_dir_ops;
 
 /* file.c */
 extern const struct inode_operations daxfs_file_inode_ops;
+extern const struct inode_operations daxfs_symlink_inode_ops;
 extern const struct file_operations daxfs_file_ops;
 extern const struct address_space_operations daxfs_aops;
 extern long daxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+extern int daxfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+			 struct kstat *stat, u32 request_mask,
+			 unsigned int query_flags);
+extern int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			 struct iattr *attr);
 extern int daxfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 
 /* file.c - base image data access */
@@ -161,9 +167,21 @@ static inline void daxfs_update_blocks(struct inode *inode)
 	inode->i_blocks = (i_size_read(inode) + 511) >> 9;
 }
 
+static inline __le64 daxfs_encode_time(struct timespec64 ts)
+{
+	return cpu_to_le64(timespec64_to_ns(&ts));
+}
+
+static inline struct timespec64 daxfs_decode_time(__le64 time)
+{
+	return ns_to_timespec64(le64_to_cpu(time));
+}
+
 /* inode.c */
 extern struct inode *daxfs_alloc_inode(struct super_block *sb);
 extern void daxfs_free_inode(struct inode *inode);
+extern struct daxfs_ovl_inode_entry *daxfs_copy_up_inode(struct inode *inode);
+extern void daxfs_touch(struct inode *inode, int flags);
 extern int __init daxfs_inode_cache_init(void);
 extern void daxfs_inode_cache_destroy(void);
 
@@ -249,8 +267,8 @@ extern void daxfs_overlay_exit(struct daxfs_info *info);
 
 extern struct daxfs_ovl_inode_entry *daxfs_overlay_get_inode(
 	struct daxfs_info *info, u64 ino);
-extern int daxfs_overlay_set_inode(struct daxfs_info *info, u64 ino,
-				   const struct daxfs_ovl_inode_entry *ie);
+extern int daxfs_overlay_insert_inode(struct daxfs_info *info, u64 ino,
+				      const struct daxfs_ovl_inode_entry *ie);
 extern void *daxfs_overlay_get_page(struct daxfs_info *info, u64 ino,
 				    u64 pgoff);
 extern void daxfs_overlay_zero_pages(struct daxfs_info *info, u64 ino,

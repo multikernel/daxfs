@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <dirent.h>
 #include <getopt.h>
 #include <stdint.h>
@@ -465,6 +466,19 @@ static int write_overlay_region(void *overlay_mem, uint32_t bucket_count,
 	return 0;
 }
 
+/* Signed ns since the epoch, kept within what 64 bits can hold */
+static uint64_t encode_time(const struct timespec *ts)
+{
+	const int64_t max_sec = INT64_MAX / 1000000000 - 1;
+	int64_t sec = ts->tv_sec;
+
+	if (sec > max_sec)
+		sec = max_sec;
+	if (sec < -max_sec)
+		sec = -max_sec;
+	return htole64(sec * 1000000000 + ts->tv_nsec);
+}
+
 /* One read() returns at most 2 GB */
 static void read_file(const char *path, char *buf, size_t size)
 {
@@ -512,6 +526,8 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
 		di->uid = htole32(e->st.st_uid);
 		di->gid = htole32(e->st.st_gid);
 		di->nlink = htole32(e->st.st_nlink);
+		di->mtime = encode_time(&e->st.st_mtim);
+		di->ctime = encode_time(&e->st.st_ctim);
 
 		if (S_ISREG(e->st.st_mode)) {
 			di->size = htole64(e->st.st_size);
@@ -820,6 +836,7 @@ static int write_empty_image(void *mem, size_t mem_size,
 			block_size + bucket_array_size;
 		struct daxfs_ovl_inode_entry *ie;
 		struct daxfs_overlay_bucket *buckets;
+		struct timespec now;
 		uint64_t key, pool_off;
 		uint32_t idx;
 
@@ -833,6 +850,9 @@ static int write_empty_image(void *mem, size_t mem_size,
 		ie->size = htole64(0);
 		ie->nlink = htole32(2);
 		ie->flags = 0;
+		clock_gettime(CLOCK_REALTIME, &now);
+		ie->mtime = encode_time(&now);
+		ie->ctime = ie->mtime;
 		ohdr->pool_alloc = htole64(
 			ALIGN(sizeof(struct daxfs_ovl_inode_entry), 8));
 

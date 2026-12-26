@@ -647,6 +647,71 @@ test_overlay_truncate_base() {
     pass "Truncate discards base image data"
 }
 
+# Dropping the inode cache makes stat() read inodes back from the image
+drop_inodes() {
+    sync
+    echo 2 > /proc/sys/vm/drop_caches
+}
+
+test_overlay_base_times() {
+    run_test "Base image keeps modification times"
+
+    local f
+
+    for f in hello.txt subdir link_to_hello; do
+        if [ "$(stat -c %y "$MNT/$f")" != "$(stat -c %y "$SPLIT_SOURCE/$f")" ]; then
+            fail "Base times" "$f: $(stat -c %y "$MNT/$f")"
+            return
+        fi
+    done
+
+    pass "Base image keeps modification times"
+}
+
+test_overlay_times() {
+    run_test "Times survive inode eviction"
+
+    local d="$MNT/times" f before after
+    local when="2001-02-03 04:05:06.123456789 +0000"
+
+    mkdir "$d" "$d/dir" && echo x > "$d/file" && ln -s file "$d/link" &&
+        touch -h -d "$when" "$d/file" "$d/dir" "$d/link" \
+            "$MNT/file_3.txt" "$MNT/link_to_hello" \
+        || { fail "Times" "Failed to set times"; return; }
+
+    drop_inodes
+    for f in "$d/file" "$d/dir" "$d/link" "$MNT/file_3.txt" "$MNT/link_to_hello"; do
+        if [ "$(TZ=UTC stat -c %y "$f")" != "$when" ]; then
+            fail "Times" "$f: $(TZ=UTC stat -c %y "$f")"
+            return
+        fi
+    done
+    if [ "$(readlink "$MNT/link_to_hello")" != hello.txt ]; then
+        fail "Times" "Symlink lost its target"
+        return
+    fi
+
+    before=$(date +%s)
+    echo y >> "$d/file" && echo y >> "$MNT/file_3.txt" && touch "$d/dir/new" &&
+        truncate -s 1 "$MNT/file_4.txt" \
+        || { fail "Times" "Failed to modify files"; return; }
+    after=$(stat -c %s "$MNT/file_3.txt")
+
+    drop_inodes
+    for f in "$d/file" "$d/dir" "$d/dir/new" "$MNT/file_3.txt" "$MNT/file_4.txt"; do
+        if [ "$(stat -c %Y "$f")" -lt "$before" ] || [ "$(stat -c %Z "$f")" -lt "$before" ]; then
+            fail "Times" "$f was not updated: $(stat -c '%y %z' "$f")"
+            return
+        fi
+    done
+    if [ "$(stat -c %s "$MNT/file_3.txt")" != "$after" ]; then
+        fail "Times" "Appending to a base file did not last"
+        return
+    fi
+
+    pass "Times survive inode eviction"
+}
+
 test_overlay_wide_offsets() {
     run_test "File offsets past page 1M"
 
@@ -1006,6 +1071,7 @@ main() {
     log ""
     log "Overlay Write Tests"
     log "==================="
+    test_overlay_base_times
     test_overlay_create_file
     test_overlay_modify_file
     test_overlay_mkdir
@@ -1018,6 +1084,7 @@ main() {
     test_overlay_extend_base_read
     test_overlay_truncate_zeroes
     test_overlay_truncate_base
+    test_overlay_times
     test_overlay_wide_offsets
     test_export_wide_offsets
 
