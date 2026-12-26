@@ -71,7 +71,7 @@ struct lazy_cma_allocation_data {
 #define LAZY_CMA_IOCTL_ALLOC	_IOWR(LAZY_CMA_IOC_MAGIC, 0x0, \
 				      struct lazy_cma_allocation_data)
 
-#define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
+#define ALIGN(x, a) (((x) + (a) - 1) & ~((__typeof__(x))(a) - 1))
 
 struct file_entry {
 	char path[PATH_MAX];
@@ -459,6 +459,29 @@ static int write_overlay_region(void *overlay_mem, uint32_t bucket_count,
 	return 0;
 }
 
+/* One read() returns at most 2 GB */
+static void read_file(const char *path, char *buf, size_t size)
+{
+	size_t done = 0;
+	ssize_t n = 0;
+	int fd;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		perror(path);
+		return;
+	}
+	while (done < size) {
+		n = read(fd, buf + done, size - done);
+		if (n <= 0)
+			break;
+		done += n;
+	}
+	if (n < 0)
+		perror(path);
+	close(fd);
+}
+
 /*
  * Unified base image writer for both static and split modes.
  * No sub-header — inode table starts at offset 0 within the base region.
@@ -490,19 +513,10 @@ static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
 
 			if (!split && !e->is_hardlink) {
 				char fullpath[PATH_MAX * 2];
-				int fd;
-				ssize_t n;
 
 				snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-				fd = open(fullpath, O_RDONLY);
-				if (fd < 0) {
-					perror(fullpath);
-					continue;
-				}
-				n = read(fd, mem + e->data_offset, e->st.st_size);
-				if (n < 0)
-					perror(fullpath);
-				close(fd);
+				read_file(fullpath, mem + e->data_offset,
+					  e->st.st_size);
 			}
 		} else if (S_ISLNK(e->st.st_mode)) {
 			char fullpath[PATH_MAX * 2];
@@ -582,19 +596,10 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
 	for (e = files_head; e; e = e->next) {
 		if (S_ISREG(e->st.st_mode) && !e->is_hardlink && e->st.st_size > 0) {
 			char fullpath[PATH_MAX * 2];
-			int src_fd;
-			ssize_t n;
 
 			snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-			src_fd = open(fullpath, O_RDONLY);
-			if (src_fd < 0) {
-				perror(fullpath);
-				continue;
-			}
-			n = read(src_fd, (char *)mem + e->data_offset, e->st.st_size);
-			if (n < 0)
-				perror(fullpath);
-			close(src_fd);
+			read_file(fullpath, (char *)mem + e->data_offset,
+				  e->st.st_size);
 		}
 	}
 
