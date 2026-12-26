@@ -87,7 +87,7 @@ static void *overlay_pool_ptr(struct daxfs_overlay *ovl, u64 pool_off,
 static void *overlay_lookup(struct daxfs_overlay *ovl, struct daxfs_info *info,
 			    u64 key)
 {
-	u32 idx = (u32)(key & ovl->bucket_mask);
+	u32 idx = (u32)(daxfs_ovl_hash(key) & ovl->bucket_mask);
 	u32 i;
 
 	for (i = 0; i < ovl->bucket_count; i++) {
@@ -135,7 +135,7 @@ static int overlay_insert(struct daxfs_overlay *ovl, u64 key, u64 pool_offset,
 {
 	u64 new_sk = DAXFS_OVL_MAKE(DAXFS_OVL_USED, key);
 	u64 new_val = DAXFS_OVL_VALUE_MAKE(pool_offset);
-	u32 idx = (u32)(key & ovl->bucket_mask);
+	u32 idx = (u32)(daxfs_ovl_hash(key) & ovl->bucket_mask);
 	u32 i;
 
 	for (i = 0; i < ovl->bucket_count; i++) {

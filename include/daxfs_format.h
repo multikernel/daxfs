@@ -125,7 +125,7 @@ struct daxfs_dirent {
  */
 
 #define DAXFS_OVERLAY_MAGIC	0x6f766c79	/* "ovly" */
-#define DAXFS_OVERLAY_VERSION	3
+#define DAXFS_OVERLAY_VERSION	4
 
 /* Entry types stored in pool */
 #define DAXFS_OVL_INODE		1
@@ -182,6 +182,21 @@ struct daxfs_overlay_bucket {
 #define DAXFS_OVL_KEY_DIRLIST(ino)		((((__u64)(ino)) << 20) | 0xFFFFE)
 #define DAXFS_OVL_KEY_INO(key)			((key) >> 20)
 #define DAXFS_OVL_KEY_PGOFF(key)		((key) & 0xFFFFF)
+
+/*
+ * First bucket to probe for a key, before masking with bucket_count - 1.
+ * The low bits of a key are the page offset, the same for every inode
+ * entry, so mix all bits into them (MurmurHash3 finalizer).
+ */
+static inline __u64 daxfs_ovl_hash(__u64 key)
+{
+	key ^= key >> 33;
+	key *= 0xff51afd7ed558ccdULL;
+	key ^= key >> 33;
+	key *= 0xc4ceb9fe1a85ec53ULL;
+	key ^= key >> 33;
+	return key;
+}
 
 /*
  * Overlay header — 4KB, at overlay_offset
