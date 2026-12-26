@@ -756,6 +756,30 @@ test_empty_parallel_create() {
     pass "Parallel creates keep entries apart"
 }
 
+# In the root directory, this name's FNV-1a hash is the untyped key of page 0
+# of inode 2, the first inode an empty image hands out.
+test_empty_key_collision() {
+    run_test "File name cannot pose as file data"
+
+    local name=$'\x70\x4c\x7d\x01\xd0\x71\x64\x1f\x1f\x5e\x03\x18\x23\x30\xb4\x46\x13\x4f\xfc\xf4'
+
+    truncate -s 4096 "$MNT/victim" && touch "$MNT/$name" \
+        || { fail "Key collision" "Failed to create files"; return; }
+
+    if [ "$(stat -c %i "$MNT/victim")" != 2 ]; then
+        fail "Key collision" "victim is not inode 2, the name is stale"
+        return
+    fi
+
+    if ! cmp -n 4096 "$MNT/victim" /dev/zero; then
+        fail "Key collision" "A directory entry shows up as file data"
+        return
+    fi
+
+    rm -f "$MNT/victim" "$MNT/$name"
+    pass "File name cannot pose as file data"
+}
+
 #
 # Inspect tests
 #
@@ -941,6 +965,7 @@ main() {
     # Empty mode tests
     setup_empty
     test_empty_create
+    test_empty_key_collision
     test_empty_write
     test_empty_readdir
     test_empty_parallel_create

@@ -154,10 +154,10 @@ no locks.
 - **Bump allocator** for pool entries (atomic fetch-and-add on `pool_alloc`)
 - **Entry types**: inode metadata, data pages (4KB COW), directory entries with tombstone deletion
 
-Key encoding (63 bits):
+Key encoding (63 bits, the top 3 hold the entry type so that keys of different types never match):
 - **Data**: `(ino << 20) | pgoff` (up to 1M pages per file)
 - **Inode**: `(ino << 20) | 0xFFFFF` (sentinel pgoff)
-- **Dirent**: `FNV-1a(parent_ino, name)` (63-bit hash)
+- **Dirent**: `FNV-1a(parent_ino, name)` (60-bit hash)
 
 Read path: overlay → base image → pcache (backing store).
 Write path: COW from base image into overlay data page.

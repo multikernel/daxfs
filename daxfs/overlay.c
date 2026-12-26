@@ -23,8 +23,8 @@
  * ============================================================================
  */
 
-/* FNV-1a 64-bit hash for dirent keys */
-static u64 fnv1a_hash(u64 parent_ino, const char *name, u16 name_len)
+/* Dirent key: FNV-1a 64-bit hash of the parent and the name */
+static u64 dirent_key(u64 parent_ino, const char *name, u16 name_len)
 {
 	u64 hash = 0xcbf29ce484222325ULL;
 	const u8 *p;
@@ -43,8 +43,7 @@ static u64 fnv1a_hash(u64 parent_ino, const char *name, u16 name_len)
 		hash *= 0x100000001b3ULL;
 	}
 
-	/* Return 63-bit key (bit 0 is reserved for state) */
-	return hash >> 1;
+	return DAXFS_OVL_KEY_DIRENT(hash);
 }
 
 /*
@@ -81,6 +80,42 @@ static void *overlay_pool_ptr(struct daxfs_overlay *ovl, u64 pool_off,
 }
 
 /*
+ * Resolve the pool offset stored under @key.
+ * Returns NULL if the entry is out of bounds or not of the key's type.
+ */
+static void *overlay_entry(struct daxfs_overlay *ovl, u64 key, u64 pool_off)
+{
+	u32 type = DAXFS_OVL_KEY_TYPE(key);
+	size_t size;
+	void *entry;
+
+	switch (type) {
+	case DAXFS_OVL_INODE:
+		size = sizeof(struct daxfs_ovl_inode_entry);
+		break;
+	case DAXFS_OVL_DATA:
+		/* Data pages have no header to check */
+		return overlay_pool_ptr(ovl, pool_off, PAGE_SIZE);
+	case DAXFS_OVL_DIRENT:
+		size = sizeof(struct daxfs_ovl_dirent_entry);
+		break;
+	case DAXFS_OVL_DIRLIST:
+		size = sizeof(struct daxfs_ovl_dirlist_entry);
+		break;
+	default:
+		return NULL;
+	}
+
+	entry = overlay_pool_ptr(ovl, pool_off, size);
+	if (!entry || le32_to_cpu(READ_ONCE(*(__le32 *)entry)) != type) {
+		pr_err_ratelimited("daxfs: overlay key 0x%llx leads to a bad entry\n",
+				   key);
+		return NULL;
+	}
+	return entry;
+}
+
+/*
  * Lookup a key in the hash table.
  * Returns pointer to pool entry, or NULL if not found.
  */
@@ -107,8 +142,8 @@ static void *overlay_lookup(struct daxfs_overlay *ovl, struct daxfs_info *info,
 
 			/* Pairs with the CAS on value in overlay_insert() */
 			daxfs_observe_fence(ovl->mem_model);
-			return overlay_pool_ptr(ovl, DAXFS_OVL_VALUE_OFF(val),
-						1);
+			return overlay_entry(ovl, key,
+					     DAXFS_OVL_VALUE_OFF(val));
 		}
 	}
 
@@ -742,7 +777,7 @@ struct daxfs_ovl_dirent_entry *daxfs_overlay_lookup_dirent(
 	if (!ovl)
 		return NULL;
 
-	key = fnv1a_hash(parent_ino, name, name_len);
+	key = dirent_key(parent_ino, name, name_len);
 	head = overlay_lookup(ovl, info, key);
 	if (!head)
 		return NULL;
@@ -870,7 +905,7 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
 	if (!ovl)
 		return -EROFS;
 
-	key = fnv1a_hash(parent_ino, name, name_len);
+	key = dirent_key(parent_ino, name, name_len);
 
 	/* Fast path: an entry for this exact name already exists. */
 	head = overlay_lookup(ovl, info, key);
@@ -959,7 +994,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
 	if (!ovl)
 		return -EROFS;
 
-	key = fnv1a_hash(parent_ino, name, name_len);
+	key = dirent_key(parent_ino, name, name_len);
 
 	/* If the dirent already exists in overlay, just tombstone it. */
 	head = overlay_lookup(ovl, info, key);
