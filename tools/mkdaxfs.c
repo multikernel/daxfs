@@ -828,7 +828,8 @@ static int write_empty_image(void *mem, size_t mem_size,
 		/* Insert into hash table */
 		key = DAXFS_OVL_KEY_INODE(DAXFS_ROOT_INO);
 		buckets = mem + overlay_offset + block_size;
-		idx = (uint32_t)(key & (overlay_buckets - 1));
+		idx = (uint32_t)(daxfs_ovl_hash(key) &
+				 (overlay_buckets - 1));
 		buckets[idx].state_key = htole64(DAXFS_OVL_MAKE(
 			DAXFS_OVL_USED, key));
 		buckets[idx].value = htole64(DAXFS_OVL_VALUE_MAKE(pool_off));
