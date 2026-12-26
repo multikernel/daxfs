@@ -47,7 +47,7 @@ struct inode *daxfs_iget(struct super_block *sb, u64 ino)
 	struct daxfs_info *info = DAXFS_SB(sb);
 	struct daxfs_inode_info *di;
 	struct inode *inode;
-	struct timespec64 zerotime = {0, 0};
+	__le64 mtime = 0, ctime = 0;
 	umode_t mode = 0;
 	loff_t size = 0;
 	uid_t uid = 0;
@@ -67,6 +67,11 @@ struct inode *daxfs_iget(struct super_block *sb, u64 ino)
 
 	di = DAXFS_I(inode);
 
+	if (info->base_inodes && daxfs_valid_base_ino(info, ino)) {
+		di->raw = &info->base_inodes[ino - 1];
+		di->data_offset = le64_to_cpu(di->raw->data_offset);
+	}
+
 	/* Check overlay first */
 	if (info->overlay) {
 		struct daxfs_ovl_inode_entry *oie;
@@ -78,19 +83,21 @@ struct inode *daxfs_iget(struct super_block *sb, u64 ino)
 			uid = le32_to_cpu(oie->uid);
 			gid = le32_to_cpu(oie->gid);
 			nlink = le32_to_cpu(oie->nlink);
+			mtime = READ_ONCE(oie->mtime);
+			ctime = READ_ONCE(oie->ctime);
 			goto found;
 		}
 	}
 
 	/* Base image lookup */
-	if (info->base_inodes && ino <= info->base_inode_count) {
-		di->raw = &info->base_inodes[ino - 1];
-		di->data_offset = le64_to_cpu(di->raw->data_offset);
+	if (di->raw) {
 		mode = le32_to_cpu(di->raw->mode);
 		size = le64_to_cpu(di->raw->size);
 		uid = le32_to_cpu(di->raw->uid);
 		gid = le32_to_cpu(di->raw->gid);
 		nlink = le32_to_cpu(di->raw->nlink);
+		mtime = di->raw->mtime;
+		ctime = di->raw->ctime;
 		goto found;
 	}
 
@@ -106,9 +113,10 @@ found:
 	daxfs_update_blocks(inode);
 	set_nlink(inode, nlink);
 
-	inode_set_mtime_to_ts(inode,
-		inode_set_atime_to_ts(inode,
-			inode_set_ctime_to_ts(inode, zerotime)));
+	/* atime is not stored: reads must not write to shared memory */
+	inode_set_atime_to_ts(inode,
+		inode_set_mtime_to_ts(inode, daxfs_decode_time(mtime)));
+	inode_set_ctime_to_ts(inode, daxfs_decode_time(ctime));
 
 	switch (mode & S_IFMT) {
 	case S_IFREG:
@@ -121,7 +129,7 @@ found:
 		inode->i_fop = &daxfs_dir_ops;
 		break;
 	case S_IFLNK:
-		inode->i_op = &simple_symlink_inode_operations;
+		inode->i_op = &daxfs_symlink_inode_ops;
 		/* Check overlay for symlink target (stored in data page 0) */
 		if (info->overlay) {
 			void *page = daxfs_overlay_get_page(info, ino, 0);
@@ -161,6 +169,60 @@ found:
 done:
 	unlock_new_inode(inode);
 	return inode;
+}
+
+/*
+ * Get the overlay entry of an inode. An inode that so far only lives in the
+ * base image gets one from its current VFS state.
+ */
+struct daxfs_ovl_inode_entry *daxfs_copy_up_inode(struct inode *inode)
+{
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	struct daxfs_ovl_inode_entry *oie, ie;
+	int ret;
+
+	oie = daxfs_overlay_get_inode(info, inode->i_ino);
+	if (oie)
+		return oie;
+
+	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
+	ie.mode = cpu_to_le32(inode->i_mode);
+	ie.uid = cpu_to_le32(from_kuid(&init_user_ns, inode->i_uid));
+	ie.gid = cpu_to_le32(from_kgid(&init_user_ns, inode->i_gid));
+	ie.size = cpu_to_le64(i_size_read(inode));
+	ie.nlink = cpu_to_le32(inode->i_nlink);
+	ie.flags = 0;
+	ie.mtime = daxfs_encode_time(inode_get_mtime(inode));
+	ie.ctime = daxfs_encode_time(inode_get_ctime(inode));
+
+	ret = daxfs_overlay_insert_inode(info, inode->i_ino, &ie);
+	if (ret && ret != -EEXIST)
+		return ERR_PTR(ret);
+	oie = daxfs_overlay_get_inode(info, inode->i_ino);
+	return oie ? oie : ERR_PTR(-EIO);
+}
+
+/*
+ * Set the ATTR_MTIME and ATTR_CTIME given in @flags to the current time. The
+ * change that calls for it is already made, so with no room left for an
+ * overlay entry the time stays in memory.
+ */
+void daxfs_touch(struct inode *inode, int flags)
+{
+	struct daxfs_ovl_inode_entry *oie = daxfs_copy_up_inode(inode);
+	struct timespec64 now = current_time(inode);
+
+	/* The entry goes first, as getattr() copies it to the inode */
+	if (!IS_ERR(oie)) {
+		if (flags & ATTR_MTIME)
+			WRITE_ONCE(oie->mtime, daxfs_encode_time(now));
+		if (flags & ATTR_CTIME)
+			WRITE_ONCE(oie->ctime, daxfs_encode_time(now));
+	}
+	if (flags & ATTR_MTIME)
+		inode_set_mtime_to_ts(inode, now);
+	if (flags & ATTR_CTIME)
+		inode_set_ctime_to_ts(inode, now);
 }
 
 int __init daxfs_inode_cache_init(void)

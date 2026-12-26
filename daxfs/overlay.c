@@ -162,11 +162,10 @@ static void *overlay_lookup(struct daxfs_overlay *ovl, struct daxfs_info *info,
  * the key can do step 2, so a kernel that dies between the steps blocks
  * nobody.
  *
- * If the key already has a value, replace it if @replace is true, or leave
- * it alone and return -EEXIST. Returns -ENOSPC if the table is full.
+ * If the key already has a value, leave it alone and return -EEXIST.
+ * Returns -ENOSPC if the table is full.
  */
-static int overlay_insert(struct daxfs_overlay *ovl, u64 key, u64 pool_offset,
-			  bool replace)
+static int overlay_insert(struct daxfs_overlay *ovl, u64 key, u64 pool_offset)
 {
 	u64 new_sk = DAXFS_OVL_MAKE(DAXFS_OVL_USED, key);
 	u64 new_val = DAXFS_OVL_VALUE_MAKE(pool_offset);
@@ -177,10 +176,10 @@ static int overlay_insert(struct daxfs_overlay *ovl, u64 key, u64 pool_offset,
 		u32 probe = (idx + i) & ovl->bucket_mask;
 		struct daxfs_overlay_bucket *b = &ovl->buckets[probe];
 		u64 sk = bucket_read(ovl, b);
-		u64 old, val = DAXFS_OVL_VALUE_UNSET;
 
 		if (DAXFS_OVL_STATE(sk) == DAXFS_OVL_FREE) {
-			old = bucket_cmpxchg(ovl, b, sk, new_sk);
+			u64 old = bucket_cmpxchg(ovl, b, sk, new_sk);
+
 			sk = old == sk ? new_sk : old;
 		}
 
@@ -189,12 +188,9 @@ static int overlay_insert(struct daxfs_overlay *ovl, u64 key, u64 pool_offset,
 
 		/* The entry must be visible before the value that leads to it */
 		daxfs_publish_fence(ovl->mem_model);
-		while ((old = daxfs_cas64(ovl->mem_model, &b->value,
-					  val, new_val)) != val) {
-			if (!replace)
-				return -EEXIST;
-			val = old;
-		}
+		if (daxfs_cas64(ovl->mem_model, &b->value, DAXFS_OVL_VALUE_UNSET,
+				new_val) != DAXFS_OVL_VALUE_UNSET)
+			return -EEXIST;
 		return 0;
 	}
 
@@ -469,17 +465,11 @@ struct daxfs_ovl_inode_entry *daxfs_overlay_get_inode(struct daxfs_info *info,
 }
 
 /*
- * Set overlay inode metadata (insert or update).
- *
- * Always allocates a new pool entry and uses overlay_insert() which
- * atomically handles the "key already exists" case via CAS. This avoids
- * a TOCTOU race where two hosts both see the key as absent, both
- * allocate, and one silently overwrites the other's in-place update.
- *
- * A replaced inode entry is deliberately NOT recycled (see below).
+ * Insert overlay inode metadata. Returns -EEXIST if the inode has an entry
+ * already. That one stays, as other hosts update it in place.
  */
-int daxfs_overlay_set_inode(struct daxfs_info *info, u64 ino,
-			    const struct daxfs_ovl_inode_entry *ie)
+int daxfs_overlay_insert_inode(struct daxfs_info *info, u64 ino,
+			       const struct daxfs_ovl_inode_entry *ie)
 {
 	struct daxfs_overlay *ovl = info->overlay;
 	u64 key = DAXFS_OVL_KEY_INODE(ino);
@@ -498,28 +488,10 @@ int daxfs_overlay_set_inode(struct daxfs_info *info, u64 ino,
 	*dst = *ie;
 	daxfs_publish_fence(ovl->mem_model);
 
-	ret = overlay_insert(ovl, key, pool_off, true);
+	ret = overlay_insert(ovl, key, pool_off);
 	if (ret)
-		return ret;
-
-	/*
-	 * Intentionally do NOT recycle the replaced inode entry. Lookups
-	 * (daxfs_overlay_get_inode) hand back raw DAX pool pointers, and the
-	 * hot update paths mutate the entry in place (size on write-extend,
-	 * fields on setattr). A reader or in-place writer on another CPU or
-	 * host may still hold the old pointer, and there is no cross-host
-	 * reclamation scheme (RCU/epochs do not span kernels), so putting the
-	 * entry on the reuse list could let a concurrent access observe or
-	 * clobber a recycled, overwritten entry.
-	 *
-	 * This replace path only fires on a rare insert/insert race (created
-	 * inodes get unique numbers from a shared counter, and all updates to
-	 * an existing entry are in place), so the leaked entry is negligible.
-	 * Revisit with generation-checked handles if an intentional
-	 * high-frequency replace path is ever added.
-	 */
-
-	return 0;
+		overlay_pool_free(ovl, pool_off, DAXFS_OVL_INODE);
+	return ret;
 }
 
 /*
@@ -626,7 +598,7 @@ void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,
 	/* Ensure page data is globally visible before publishing key */
 	daxfs_publish_fence(ovl->mem_model);
 
-	ret = overlay_insert(ovl, key, pool_off, false);
+	ret = overlay_insert(ovl, key, pool_off);
 	if (ret == -EEXIST) {
 		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DATA);
 		return overlay_lookup(ovl, info, key);
@@ -877,7 +849,7 @@ static struct daxfs_ovl_dirlist_entry *overlay_get_dirlist(
 		dl->first = cpu_to_le64(DAXFS_OVL_NO_NEXT);
 		daxfs_publish_fence(ovl->mem_model);
 
-		ret = overlay_insert(ovl, key, pool_off, false);
+		ret = overlay_insert(ovl, key, pool_off);
 		if (ret == -EEXIST) {
 			/*
 			 * Another host created it concurrently.
@@ -972,7 +944,7 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
 						 &existing);
 	} else {
 		/* Key absent: try to become the bucket owner for it. */
-		ret = overlay_insert(ovl, key, pool_off, false);
+		ret = overlay_insert(ovl, key, pool_off);
 		if (ret == -EEXIST) {
 			/* Another host owns the key now; append-if-unique. */
 			head = overlay_lookup(ovl, info, key);
@@ -1058,7 +1030,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
 						 name, name_len, pool_off,
 						 &existing);
 	} else {
-		ret = overlay_insert(ovl, key, pool_off, false);
+		ret = overlay_insert(ovl, key, pool_off);
 		if (ret == -EEXIST) {
 			/* Concurrent insert — append-if-unique to their chain. */
 			head = overlay_lookup(ovl, info, key);
