@@ -125,9 +125,9 @@ struct daxfs_dirent {
  */
 
 #define DAXFS_OVERLAY_MAGIC	0x6f766c79	/* "ovly" */
-#define DAXFS_OVERLAY_VERSION	4
+#define DAXFS_OVERLAY_VERSION	5
 
-/* Entry types stored in pool */
+/* Entry types, stored in keys and in pool entries other than data pages */
 #define DAXFS_OVL_INODE		1
 #define DAXFS_OVL_DATA		2
 #define DAXFS_OVL_DIRENT	3
@@ -170,18 +170,30 @@ struct daxfs_overlay_bucket {
 #define DAXFS_OVL_VALUE_OFF(v)		((v) & ~(__u64)1)
 
 /*
- * Key encoding (63 bits):
- *   DATA:    (ino << 20) | (pgoff & 0xFFFFF)   — pgoff must be < 0xFFFFE
- *   INODE:   (ino << 20) | 0xFFFFF             — sentinel
- *   DIRLIST: (ino << 20) | 0xFFFFE             — sentinel
- *   DIRENT:  hash(parent_ino, name)            — 63-bit FNV-1a variant
+ * Key encoding (63 bits): the entry type in bits[62:60], then
+ *   DATA:    (ino << 20) | pgoff       pgoff must be < 0xFFFFE
+ *   INODE:   (ino << 20) | 0xFFFFF     sentinel
+ *   DIRLIST: (ino << 20) | 0xFFFFE     sentinel
+ *   DIRENT:  hash(parent_ino, name)    60 bits of FNV-1a
+ *
+ * Users choose names, and FNV-1a is easy to invert. The type keeps a name
+ * from being picked to match the key of another file's inode or data.
  */
+#define DAXFS_OVL_KEY_TYPE_SHIFT		60
+#define DAXFS_OVL_KEY_MAKE(type, id)		\
+	(((__u64)(type) << DAXFS_OVL_KEY_TYPE_SHIFT) | \
+	 ((id) & ((1ULL << DAXFS_OVL_KEY_TYPE_SHIFT) - 1)))
+#define DAXFS_OVL_KEY_TYPE(key)			((key) >> DAXFS_OVL_KEY_TYPE_SHIFT)
+
 #define DAXFS_OVL_MAX_PGOFF			0xFFFFDULL	/* Max valid pgoff for DATA keys */
-#define DAXFS_OVL_KEY_DATA(ino, pgoff)		((((__u64)(ino)) << 20) | ((pgoff) & 0xFFFFF))
-#define DAXFS_OVL_KEY_INODE(ino)		((((__u64)(ino)) << 20) | 0xFFFFF)
-#define DAXFS_OVL_KEY_DIRLIST(ino)		((((__u64)(ino)) << 20) | 0xFFFFE)
-#define DAXFS_OVL_KEY_INO(key)			((key) >> 20)
-#define DAXFS_OVL_KEY_PGOFF(key)		((key) & 0xFFFFF)
+#define DAXFS_OVL_KEY_DATA(ino, pgoff)		\
+	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DATA, ((__u64)(ino) << 20) | ((pgoff) & 0xFFFFF))
+#define DAXFS_OVL_KEY_INODE(ino)		\
+	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_INODE, ((__u64)(ino) << 20) | 0xFFFFF)
+#define DAXFS_OVL_KEY_DIRLIST(ino)		\
+	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DIRLIST, ((__u64)(ino) << 20) | 0xFFFFE)
+#define DAXFS_OVL_KEY_DIRENT(hash)		\
+	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DIRENT, hash)
 
 /*
  * First bucket to probe for a key, before masking with bucket_count - 1.
