@@ -3,7 +3,7 @@
 CC ?= gcc
 CFLAGS ?= -Wall -Wextra -O2 -g
 
-TESTS = test_mmap test_rename test_readdir
+TESTS = test_mmap test_rename test_readdir test_large_dir
 
 all: $(TESTS)
 
@@ -14,6 +14,9 @@ test_rename: test_rename.c
 	$(CC) $(CFLAGS) -o $@ $<
 
 test_readdir: test_readdir.c
+	$(CC) $(CFLAGS) -o $@ $<
+
+test_large_dir: test_large_dir.c
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean:

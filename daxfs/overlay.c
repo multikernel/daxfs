@@ -1136,6 +1136,16 @@ static bool overlay_emit_dirent(struct daxfs_info *info,
 }
 
 /*
+ * No intact directory list is longer than this, so a walk that gets there is
+ * going in circles.
+ */
+static u64 overlay_max_dirents(struct daxfs_overlay *ovl)
+{
+	return div_u64(le64_to_cpu(ovl->header->pool_size),
+		       sizeof(struct daxfs_ovl_dirent_entry));
+}
+
+/*
  * Check if a directory has any non-tombstone overlay entries.
  * Returns true if at least one live entry exists.
  */
@@ -1144,8 +1154,7 @@ bool daxfs_overlay_dir_has_entries(struct daxfs_info *info, u64 parent_ino)
 	struct daxfs_overlay *ovl = info->overlay;
 	u64 key;
 	struct daxfs_ovl_dirlist_entry *dl;
-	u64 off;
-	int limit = 1 << 20;
+	u64 off, limit;
 
 	if (!ovl)
 		return false;
@@ -1155,6 +1164,7 @@ bool daxfs_overlay_dir_has_entries(struct daxfs_info *info, u64 parent_ino)
 	if (!dl)
 		return false;
 
+	limit = overlay_max_dirents(ovl);
 	off = daxfs_load_once64(ovl->mem_model, &dl->first);
 
 	while (off != DAXFS_OVL_NO_NEXT && limit-- > 0) {
@@ -1193,9 +1203,8 @@ int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 	struct daxfs_overlay *ovl = info->overlay;
 	u64 key;
 	struct daxfs_ovl_dirlist_entry *dl;
-	u64 off;
+	u64 off, limit;
 	bool found = ctx->pos <= start;
-	int limit = 1 << 20; /* Guard against corrupt chains */
 
 	if (!ovl)
 		return 0;
@@ -1205,6 +1214,7 @@ int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 	if (!dl)
 		return 0; /* No overlay entries for this directory */
 
+	limit = overlay_max_dirents(ovl);
 	off = daxfs_load_once64(ovl->mem_model, &dl->first);
 
 	while (off != DAXFS_OVL_NO_NEXT && limit-- > 0) {
