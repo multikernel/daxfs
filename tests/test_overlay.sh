@@ -542,6 +542,38 @@ test_overlay_rename() {
     pass "Rename via overlay"
 }
 
+test_overlay_rename_dir() {
+    run_test "Rename onto a directory only if it is empty"
+
+    local d="$MNT/rendir"
+
+    mkdir "$d" "$d/src" "$d/full" "$d/empty" &&
+        echo src > "$d/src/file" && echo full > "$d/full/file" \
+        || { fail "Rename directory" "Failed to set up"; return; }
+
+    if mv -T "$d/src" "$d/full" 2>/dev/null; then
+        fail "Rename directory" "Replaced an overlay directory with files in it"
+        return
+    fi
+    if mv -T "$d/src" "$MNT/subdir" 2>/dev/null; then
+        fail "Rename directory" "Replaced a base directory with files in it"
+        return
+    fi
+    if [ "$(cat "$d/src/file" "$d/full/file")" != $'src\nfull' ] ||
+       [ ! -f "$MNT/subdir/nested.txt" ]; then
+        fail "Rename directory" "Files went missing"
+        return
+    fi
+
+    if ! mv -T "$d/src" "$d/empty" || [ -e "$d/src" ] ||
+       [ "$(cat "$d/empty/file")" != src ]; then
+        fail "Rename directory" "Failed to replace an empty directory"
+        return
+    fi
+
+    pass "Rename onto a directory only if it is empty"
+}
+
 test_overlay_truncate() {
     run_test "Truncate via overlay"
 
@@ -1130,6 +1162,7 @@ main() {
     test_overlay_create_file
     test_overlay_modify_file
     test_overlay_mkdir
+    test_overlay_rename_dir
     test_overlay_unlink
     test_overlay_rmdir
     test_overlay_symlink
