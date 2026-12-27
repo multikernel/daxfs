@@ -487,6 +487,11 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	if (target && (flags & RENAME_NOREPLACE))
 		return -EEXIST;
 
+	/* The VFS made sure that only a directory replaces a directory */
+	if (target && S_ISDIR(target->i_mode) &&
+	    !daxfs_dir_is_empty(info, target))
+		return -ENOTEMPTY;
+
 	/* Step 1: Set new dirent (file becomes visible in new location) */
 	ret = daxfs_overlay_create_dirent(info, new_dir->i_ino, inode->i_ino,
 					  inode->i_mode,
