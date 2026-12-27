@@ -264,6 +264,7 @@ setup_split() {
     dd if=/dev/urandom of="$SPLIT_SOURCE/largefile.bin" bs="$PAGE_SIZE" count=4 2>/dev/null
     LARGE_CKSUM=$(md5sum "$SPLIT_SOURCE/largefile.bin" | awk '{print $1}')
     dd if=/dev/urandom of="$SPLIT_SOURCE/truncbase.bin" bs="$PAGE_SIZE" count=4 2>/dev/null
+    dd if=/dev/urandom of="$SPLIT_SOURCE/shortwrite.bin" bs="$PAGE_SIZE" count=1 2>/dev/null
 
     # Create more files to exercise multiple cache slots
     for i in $(seq 1 10); do
@@ -657,6 +658,21 @@ test_overlay_sparse_read() {
     fi
 
     pass "read() returns zeros for holes"
+}
+
+test_overlay_short_write() {
+    run_test "Failed write leaves the rest of the page alone"
+
+    if [ ! -x "$SCRIPT_DIR/test_short_write" ]; then
+        skip "test_short_write not built"
+        return
+    fi
+
+    local out
+    out=$("$SCRIPT_DIR/test_short_write" "$MNT/shortwrite.bin" 2>&1) \
+        || { fail "Short write" "$out"; return; }
+
+    pass "Failed write leaves the rest of the page alone"
 }
 
 test_overlay_extend_base_read() {
@@ -1326,6 +1342,7 @@ main() {
     test_overlay_readdir_changes
     test_overlay_truncate
     test_overlay_sparse_read
+    test_overlay_short_write
     test_overlay_extend_base_read
     test_overlay_truncate_zeroes
     test_overlay_truncate_base
