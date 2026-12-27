@@ -3,11 +3,14 @@
 CC ?= gcc
 CFLAGS ?= -Wall -Wextra -O2 -g
 
-TESTS = test_mmap
+TESTS = test_mmap test_rename
 
 all: $(TESTS)
 
 test_mmap: test_mmap.c
+	$(CC) $(CFLAGS) -o $@ $<
+
+test_rename: test_rename.c
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean:
@@ -18,7 +21,7 @@ MOUNTPOINT ?= /mnt/daxfs
 
 test-mmap: $(TESTS)
 	@echo "Running mmap tests on $(MOUNTPOINT)..."
-	@for t in $(TESTS); do ./$$t $(MOUNTPOINT) || exit 1; done
+	@./test_mmap $(MOUNTPOINT)
 
 # Run full test suite (requires root, DMA heap)
 test: $(TESTS)
