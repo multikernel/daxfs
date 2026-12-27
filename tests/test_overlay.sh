@@ -1001,6 +1001,40 @@ test_empty_readdir_changes() {
     check_scan "Scan of an overlay directory while it changes" "$MNT/scan"
 }
 
+test_readdir_no_space() {
+    run_test "Files created in a full overlay are listed"
+
+    local odd i dirs=64
+
+    # A link takes one bucket, and the first one in a directory a second one.
+    # Which of the two is the last to fit depends on what came before.
+    for odd in 0 1; do
+        ensure_unmounted
+        "$MKDAXFS" --empty -H "$HEAP_DEV" -s "$IMAGE_SIZE" -B 256 -m "$MNT" \
+            || { fail "Full overlay" "mkdaxfs failed"; return; }
+
+        touch "$MNT/file"
+        [ "$odd" = 0 ] || ln "$MNT/file" "$MNT/odd"
+        for i in $(seq $dirs); do mkdir "$MNT/d$i"; done
+        for i in $(seq $dirs); do
+            ln "$MNT/file" "$MNT/d$i/link" 2>/dev/null || true
+        done
+
+        if [ -e "$MNT/d$dirs/link" ]; then
+            fail "Full overlay" "Overlay did not fill up"
+            return
+        fi
+        for i in $(seq $dirs); do
+            if [ -e "$MNT/d$i/link" ] && [ -z "$(ls "$MNT/d$i")" ]; then
+                fail "Full overlay" "d$i/link exists but is not listed"
+                return
+            fi
+        done
+    done
+
+    pass "Files created in a full overlay are listed"
+}
+
 # Use up the overlay pool, down to the last directory entry
 fill_pool() {
     local i=0
@@ -1239,6 +1273,7 @@ main() {
     test_empty_parallel_create
     test_empty_rename_atomic
     test_empty_readdir_changes
+    test_readdir_no_space
     test_rename_no_space
 
     # Inspect tests

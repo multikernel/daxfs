@@ -868,16 +868,11 @@ static struct daxfs_ovl_dirlist_entry *overlay_get_dirlist(
  * CAS-prepend a dirent (at pool_off) to the directory's dirent list.
  */
 static void overlay_dirlist_prepend(struct daxfs_overlay *ovl,
-				    struct daxfs_info *info,
-				    u64 parent_ino, u64 dirent_pool_off)
+				    struct daxfs_ovl_dirlist_entry *dl,
+				    u64 dirent_pool_off)
 {
-	struct daxfs_ovl_dirlist_entry *dl;
 	struct daxfs_ovl_dirent_entry *de;
 	u64 old_first;
-
-	dl = overlay_get_dirlist(ovl, info, parent_ino);
-	if (!dl)
-		return; /* Best-effort; readdir falls back to bucket scan */
 
 	de = ovl->pool + dirent_pool_off;
 
@@ -905,6 +900,7 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
 	u64 key;
 	u64 pool_off;
 	struct daxfs_ovl_dirent_entry *de, *head, *existing = NULL;
+	struct daxfs_ovl_dirlist_entry *dl;
 	int ret;
 
 	if (!ovl)
@@ -923,6 +919,11 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
 			return 0;
 		}
 	}
+
+	/* Without a list to go on, the entry would never be listed */
+	dl = overlay_get_dirlist(ovl, info, parent_ino);
+	if (!dl)
+		return -ENOSPC;
 
 	/* Allocate our candidate entry. */
 	pool_off = overlay_pool_alloc(ovl, sizeof(*de), DAXFS_OVL_DIRENT);
@@ -975,7 +976,7 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
 		return ret;
 	}
 
-	overlay_dirlist_prepend(ovl, info, parent_ino, pool_off);
+	overlay_dirlist_prepend(ovl, dl, pool_off);
 	return 0;
 }
 
@@ -993,6 +994,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
 	struct daxfs_overlay *ovl = info->overlay;
 	u64 key;
 	struct daxfs_ovl_dirent_entry *de, *head, *existing = NULL;
+	struct daxfs_ovl_dirlist_entry *dl;
 	u64 pool_off;
 	int ret;
 
@@ -1015,7 +1017,12 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
 
 	/*
 	 * Entry not in overlay — it's a base image entry. Create a tombstone.
+	 * It goes on the list too, as a later create reuses it.
 	 */
+	dl = overlay_get_dirlist(ovl, info, parent_ino);
+	if (!dl)
+		return -ENOSPC;
+
 	pool_off = overlay_pool_alloc(ovl, sizeof(*de), DAXFS_OVL_DIRENT);
 	if (pool_off == (u64)-1)
 		return -ENOSPC;
@@ -1061,7 +1068,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
 		return ret;
 	}
 
-	overlay_dirlist_prepend(ovl, info, parent_ino, pool_off);
+	overlay_dirlist_prepend(ovl, dl, pool_off);
 	return 0;
 }
 
