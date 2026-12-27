@@ -1062,6 +1062,25 @@ test_readdir_no_space() {
     pass "Files created in a full overlay are listed"
 }
 
+test_large_dir() {
+    run_test "File is found behind a million deleted ones"
+
+    if [ ! -x "$SCRIPT_DIR/test_large_dir" ]; then
+        skip "test_large_dir not built"
+        return
+    fi
+
+    ensure_unmounted
+    "$MKDAXFS" --empty -H "$HEAP_DEV" -s 512M -O 400M -B 2097152 -m "$MNT" \
+        || { fail "Large directory" "mkdaxfs failed"; return; }
+
+    local out
+    out=$("$SCRIPT_DIR/test_large_dir" "$MNT" 2>&1) \
+        || { fail "Large directory" "$out"; return; }
+
+    pass "File is found behind a million deleted ones"
+}
+
 # Use up the overlay pool, down to the last directory entry
 fill_pool() {
     local i=0
@@ -1302,6 +1321,7 @@ main() {
     test_empty_readdir_changes
     test_readdir_large_base
     test_readdir_no_space
+    test_large_dir
     test_rename_no_space
 
     # Inspect tests
