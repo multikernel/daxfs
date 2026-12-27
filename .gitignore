@@ -18,6 +18,7 @@ modules.builtin.modinfo
 /tools/daxfs-inspect
 /tests/test_mmap
 /tests/test_rename
+/tests/test_readdir
 
 # Release tarballs
 /daxfs-*.tar.gz

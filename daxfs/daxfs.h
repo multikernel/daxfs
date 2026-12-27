@@ -294,7 +294,7 @@ extern u64 daxfs_overlay_alloc_ino(struct daxfs_info *info);
 extern int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 				     u64 parent_ino,
 				     struct dir_context *ctx,
-				     loff_t *pos);
+				     loff_t start);
 extern bool daxfs_overlay_dir_has_entries(struct daxfs_info *info,
 					  u64 parent_ino);
 
