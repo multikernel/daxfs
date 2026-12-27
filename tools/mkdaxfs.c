@@ -587,15 +587,17 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
 	int fd;
 	void *mem;
 
-	if (backing_file_size == 0) {
-		printf("No regular file data to write to backing file\n");
-		return 0;
-	}
-
 	fd = open(backing_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) {
 		perror(backing_path);
 		return -1;
+	}
+
+	/* The mount opens the file even if there is nothing to read */
+	if (backing_file_size == 0) {
+		printf("No regular file data to write to backing file\n");
+		close(fd);
+		return 0;
 	}
 
 	if (ftruncate(fd, backing_file_size) < 0) {
