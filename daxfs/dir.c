@@ -136,6 +136,8 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 
 	/* Allocate inode number */
 	new_ino = daxfs_overlay_alloc_ino(info);
+	if (!new_ino)
+		return -ENOSPC;
 
 	/* Create overlay inode entry */
 	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
@@ -185,6 +187,8 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 		return -ENAMETOOLONG;
 
 	new_ino = daxfs_overlay_alloc_ino(info);
+	if (!new_ino)
+		return -ENOSPC;
 
 	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
 	ie.mode = cpu_to_le32(mode | S_IFDIR);
@@ -339,6 +343,8 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 		return -ENAMETOOLONG;
 
 	new_ino = daxfs_overlay_alloc_ino(info);
+	if (!new_ino)
+		return -ENOSPC;
 
 	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
 	ie.mode = cpu_to_le32(S_IFLNK | 0777);

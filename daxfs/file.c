@@ -610,8 +610,7 @@ static int daxfs_copy_up_base(struct daxfs_info *info, struct inode *inode,
 static void daxfs_zero_overlay(struct daxfs_info *info, struct inode *inode,
 			       loff_t from, loff_t to)
 {
-	u64 end = min_t(u64, DIV_ROUND_UP(to, PAGE_SIZE),
-			DAXFS_OVL_MAX_PGOFF + 1);
+	u64 end = min_t(u64, DIV_ROUND_UP(to, PAGE_SIZE), DAXFS_MAX_PGOFF + 1);
 	u64 pgoff = from >> PAGE_SHIFT;
 	u32 intra = offset_in_page(from);
 	void *page;
@@ -623,12 +622,7 @@ static void daxfs_zero_overlay(struct daxfs_info *info, struct inode *inode,
 		pgoff++;
 	}
 
-	for (; pgoff < end; pgoff++) {
-		page = daxfs_overlay_get_page_cached(info, inode, pgoff);
-		if (page)
-			memset(page, 0, PAGE_SIZE);
-		cond_resched();
-	}
+	daxfs_overlay_zero_pages(info, inode->i_ino, pgoff, end);
 }
 
 static int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,

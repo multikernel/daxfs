@@ -125,7 +125,7 @@ struct daxfs_dirent {
  */
 
 #define DAXFS_OVERLAY_MAGIC	0x6f766c79	/* "ovly" */
-#define DAXFS_OVERLAY_VERSION	5
+#define DAXFS_OVERLAY_VERSION	6
 
 /* Entry types, stored in keys and in pool entries other than data pages */
 #define DAXFS_OVL_INODE		1
@@ -170,11 +170,24 @@ struct daxfs_overlay_bucket {
 #define DAXFS_OVL_VALUE_OFF(v)		((v) & ~(__u64)1)
 
 /*
+ * A page of a file is named by (ino << 30) | pgoff, in overlay keys and in
+ * page cache tags. With 4 KB pages a file can grow to 4 TB, and there can be
+ * 2^30 inodes. The last two page offsets are sentinels in overlay keys.
+ */
+#define DAXFS_PGOFF_BITS		30
+#define DAXFS_PGOFF_MASK		((1ULL << DAXFS_PGOFF_BITS) - 1)
+#define DAXFS_MAX_PGOFF			(DAXFS_PGOFF_MASK - 2)
+#define DAXFS_MAX_INO			((1ULL << 30) - 1)
+
+#define DAXFS_PAGE_ID(ino, pgoff)	\
+	(((__u64)(ino) << DAXFS_PGOFF_BITS) | ((pgoff) & DAXFS_PGOFF_MASK))
+
+/*
  * Key encoding (63 bits): the entry type in bits[62:60], then
- *   DATA:    (ino << 20) | pgoff       pgoff must be < 0xFFFFE
- *   INODE:   (ino << 20) | 0xFFFFF     sentinel
- *   DIRLIST: (ino << 20) | 0xFFFFE     sentinel
- *   DIRENT:  hash(parent_ino, name)    60 bits of FNV-1a
+ *   DATA:    DAXFS_PAGE_ID(ino, pgoff)     pgoff up to DAXFS_MAX_PGOFF
+ *   INODE:   DAXFS_PAGE_ID(ino, sentinel)
+ *   DIRLIST: DAXFS_PAGE_ID(ino, sentinel)
+ *   DIRENT:  hash(parent_ino, name)        60 bits of FNV-1a
  *
  * Users choose names, and FNV-1a is easy to invert. The type keeps a name
  * from being picked to match the key of another file's inode or data.
@@ -184,14 +197,19 @@ struct daxfs_overlay_bucket {
 	(((__u64)(type) << DAXFS_OVL_KEY_TYPE_SHIFT) | \
 	 ((id) & ((1ULL << DAXFS_OVL_KEY_TYPE_SHIFT) - 1)))
 #define DAXFS_OVL_KEY_TYPE(key)			((key) >> DAXFS_OVL_KEY_TYPE_SHIFT)
+#define DAXFS_OVL_KEY_PGOFF(key)		((key) & DAXFS_PGOFF_MASK)
 
-#define DAXFS_OVL_MAX_PGOFF			0xFFFFDULL	/* Max valid pgoff for DATA keys */
+#define DAXFS_OVL_PGOFF_INODE			DAXFS_PGOFF_MASK
+#define DAXFS_OVL_PGOFF_DIRLIST			(DAXFS_PGOFF_MASK - 1)
+
 #define DAXFS_OVL_KEY_DATA(ino, pgoff)		\
-	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DATA, ((__u64)(ino) << 20) | ((pgoff) & 0xFFFFF))
+	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DATA, DAXFS_PAGE_ID(ino, pgoff))
 #define DAXFS_OVL_KEY_INODE(ino)		\
-	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_INODE, ((__u64)(ino) << 20) | 0xFFFFF)
+	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_INODE, \
+			   DAXFS_PAGE_ID(ino, DAXFS_OVL_PGOFF_INODE))
 #define DAXFS_OVL_KEY_DIRLIST(ino)		\
-	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DIRLIST, ((__u64)(ino) << 20) | 0xFFFFE)
+	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DIRLIST, \
+			   DAXFS_PAGE_ID(ino, DAXFS_OVL_PGOFF_DIRLIST))
 #define DAXFS_OVL_KEY_DIRENT(hash)		\
 	DAXFS_OVL_KEY_MAKE(DAXFS_OVL_DIRENT, hash)
 
@@ -309,7 +327,7 @@ struct daxfs_ovl_dirlist_entry {
  */
 
 #define DAXFS_PCACHE_MAGIC	0x70636163	/* "pcac" */
-#define DAXFS_PCACHE_VERSION	2
+#define DAXFS_PCACHE_VERSION	3
 
 /* Cache slot states (stored in bits[1:0] of state_tag) */
 #define PCACHE_STATE_FREE	0	/* Slot empty, available */
@@ -332,10 +350,11 @@ struct daxfs_ovl_dirlist_entry {
 #define PCACHE_REFCNT_INC	4	/* Add to state_tag to increment refcount */
 #define PCACHE_REFCNT_MAX	15
 
-/* Multi-file tag encoding: tag = (ino << 20) | (pgoff & 0xFFFFF) */
-#define PCACHE_TAG_MAKE(ino, pgoff)	((((__u64)(ino)) << 20) | ((pgoff) & 0xFFFFF))
-#define PCACHE_TAG_INO(tag)		((tag) >> 20)
-#define PCACHE_TAG_PGOFF(tag)		((tag) & 0xFFFFF)
+/* The tag has 58 bits, which leaves 28 for the inode number */
+#define PCACHE_TAG_MAKE(ino, pgoff)	DAXFS_PAGE_ID(ino, pgoff)
+#define PCACHE_TAG_INO(tag)		((tag) >> DAXFS_PGOFF_BITS)
+#define PCACHE_TAG_PGOFF(tag)		((tag) & DAXFS_PGOFF_MASK)
+#define PCACHE_MAX_INO			((1ULL << (58 - DAXFS_PGOFF_BITS)) - 1)
 
 #define PCACHE_PROBE_LEN	8
 #define PCACHE_SWEEP_BATCH	64

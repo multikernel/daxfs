@@ -92,7 +92,7 @@ int daxfs_validate_base_image(struct daxfs_info *info)
 				 * the backing store and are read through the
 				 * pcache, not the base image, so base-image
 				 * bounds do not apply. The pcache tag packs the
-				 * page offset into 20 bits (DAXFS_OVL_MAX_PGOFF),
+				 * page offset into DAXFS_PGOFF_BITS,
 				 * so the file's last page,
 				 * (data_offset + size - 1) >> PAGE_SHIFT, must
 				 * stay within range or reads alias an earlier
@@ -111,10 +111,10 @@ int daxfs_validate_base_image(struct daxfs_info *info)
 				}
 
 				last_pgoff = last_byte >> PAGE_SHIFT;
-				if (last_pgoff > DAXFS_OVL_MAX_PGOFF) {
+				if (last_pgoff > DAXFS_MAX_PGOFF) {
 					pr_err("daxfs: inode %u page offset %llu exceeds split-mode max %llu\n",
 					       i + 1, last_pgoff,
-					       (u64)DAXFS_OVL_MAX_PGOFF);
+					       (u64)DAXFS_MAX_PGOFF);
 					return -EINVAL;
 				}
 			} else if (!daxfs_valid_base_offset(info,
@@ -209,6 +209,12 @@ static int daxfs_validate_base_layout(struct daxfs_info *info)
 
 	if (inode_count == 0) {
 		pr_err("daxfs: base image has no inodes\n");
+		return -EINVAL;
+	}
+
+	if ((super->overlay_offset && inode_count > DAXFS_MAX_INO) ||
+	    (super->pcache_offset && inode_count > PCACHE_MAX_INO)) {
+		pr_err("daxfs: too many inodes for an overlay or a pcache\n");
 		return -EINVAL;
 	}
 

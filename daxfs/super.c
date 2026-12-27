@@ -162,9 +162,7 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/*
 	 * The alloc_super() default is MAX_NON_LFS (2 GiB), which caps llseek
 	 * and writes far below what a base image can hold; shared model
-	 * weights are routinely larger. Writable files have a tighter ceiling
-	 * from the overlay's 20-bit page offset, but that is per-inode and
-	 * enforced where pages are allocated, not here.
+	 * weights are routinely larger.
 	 */
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 
@@ -214,6 +212,11 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	ret = daxfs_validate_super(info);
 	if (ret)
 		goto err_unmap;
+
+	/* Overlay keys and page cache tags hold a limited page offset */
+	if (info->super->overlay_offset || info->super->pcache_offset)
+		sb->s_maxbytes = min_t(u64, MAX_LFS_FILESIZE,
+				       (DAXFS_MAX_PGOFF + 1) << PAGE_SHIFT);
 
 	/* Load base image if present */
 	if (le64_to_cpu(info->super->base_offset)) {
