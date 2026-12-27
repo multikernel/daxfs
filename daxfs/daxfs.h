@@ -118,6 +118,7 @@ struct daxfs_inode_info {
 	struct daxfs_base_inode *raw;	/* On-disk inode (base image) */
 	u64 data_offset;		/* Cached data offset */
 	struct xarray ovl_pages;	/* Local cache: pgoff → overlay page ptr */
+	bool cache_no_base;		/* Page cache holds no base data */
 };
 
 static inline struct daxfs_info *DAXFS_SB(struct super_block *sb)
@@ -255,7 +256,6 @@ extern void daxfs_pcache_exit(struct daxfs_info *info);
 extern void *daxfs_pcache_get_page(struct daxfs_info *info, u64 ino,
 				   u64 pgoff, s32 *pinned_slot);
 extern void daxfs_pcache_put_page(struct daxfs_info *info, s32 slot_idx);
-extern bool daxfs_is_pcache_data(struct daxfs_info *info, void *ptr);
 extern int daxfs_pcache_add_backing(struct daxfs_info *info, u64 ino,
 				    const char *path);
 extern int daxfs_pcache_init_export(struct daxfs_info *info,

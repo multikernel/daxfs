@@ -303,12 +303,11 @@ static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
  */
 
 /*
- * Private mappings may hold a copy of [pos, pos + len): a page cache
- * page, or a page of their own while the data lives in the overlay.
+ * Mappings may hold a copy of [pos, pos + len): a page cache page, or, if
+ * private, a page of their own while the data lives in the overlay.
  * Drop both, so that the next fault reads what was just written.
  */
-static void daxfs_drop_private_copies(struct inode *inode, loff_t pos,
-				      size_t len)
+static void daxfs_drop_copies(struct inode *inode, loff_t pos, size_t len)
 {
 	struct address_space *mapping = inode->i_mapping;
 	pgoff_t first = pos >> PAGE_SHIFT;
@@ -517,7 +516,7 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 		if (!copied)
 			copied = daxfs_copy_from_iter(info, page + intra,
 						      chunk, from);
-		daxfs_drop_private_copies(inode, pos, chunk);
+		daxfs_drop_copies(inode, pos, chunk);
 		if (copied != chunk)
 			return total ? total : -EFAULT;
 
@@ -780,69 +779,115 @@ static void *daxfs_fault_overlay_page(struct daxfs_info *info,
 	return IS_ERR(data) ? NULL : data;
 }
 
+/*
+ * Map an overlay page. Mappings that read the page before it was in the
+ * overlay hold it in the page cache, and must not miss what is written now.
+ */
+static vm_fault_t daxfs_map_overlay_page(struct vm_fault *vmf, void *data,
+					 pgprot_t prot)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	unsigned long pfn;
+
+	if (!IS_ALIGNED((unsigned long)data, PAGE_SIZE))
+		return VM_FAULT_SIGBUS;
+	pfn = daxfs_data_to_pfn(info, data);
+	if (!pfn)
+		return VM_FAULT_SIGBUS;
+
+	/* Pairs with daxfs_map_cached_page() */
+	smp_mb();
+	if (inode->i_mapping->nrpages)
+		invalidate_inode_pages2_range(inode->i_mapping, vmf->pgoff,
+					      vmf->pgoff);
+
+	return vmf_insert_pfn_prot(vmf->vma, vmf->address, pfn, prot);
+}
+
+/*
+ * Map a page that is not in the overlay from the page cache. Returns 0 if
+ * the page has moved to the overlay in the meantime.
+ */
+static vm_fault_t daxfs_map_cached_page(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
+	struct daxfs_inode_info *di = DAXFS_I(inode);
+	vm_fault_t ret;
+
+	/* Another kernel may have truncated the file */
+	if (!READ_ONCE(di->cache_no_base) && daxfs_base_dropped(info, inode)) {
+		invalidate_inode_pages2(inode->i_mapping);
+		WRITE_ONCE(di->cache_no_base, true);
+	}
+
+	ret = filemap_fault(vmf);
+	if (!(ret & VM_FAULT_LOCKED))
+		return ret;
+
+	/*
+	 * Either this sees a new overlay page, or whoever maps it finds the
+	 * page in the cache, and waits for its lock until it is mapped.
+	 */
+	smp_mb();
+	if (!daxfs_overlay_get_page_cached(info, inode, vmf->pgoff))
+		return ret;
+
+	unlock_page(vmf->page);
+	put_page(vmf->page);
+	vmf->page = NULL;
+	return 0;
+}
+
 static vm_fault_t daxfs_dax_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct inode *inode = file_inode(vma->vm_file);
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
 	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
-	bool is_write = vmf->flags & FAULT_FLAG_WRITE;
+	vm_fault_t ret;
 	void *data;
-	size_t len;
-	unsigned long pfn;
 
-	if (!is_write && pos >= inode->i_size)
-		return VM_FAULT_SIGBUS;
-
-	if (is_write && !info->overlay)
-		return VM_FAULT_SIGBUS;
-
-	/* Write fault: allocate overlay page */
-	if (is_write) {
+	if (vmf->flags & FAULT_FLAG_WRITE) {
+		if (!info->overlay)
+			return VM_FAULT_SIGBUS;
 		data = daxfs_fault_overlay_page(info, inode, pos);
 		if (!data)
 			return VM_FAULT_SIGBUS;
-
-		/*
-		 * Direct PFN mapping for page-aligned overlay data.
-		 * Non-aligned pages fall through to a copy.
-		 */
-		if (IS_ALIGNED((unsigned long)data, PAGE_SIZE)) {
-			pfn = daxfs_data_to_pfn(info, data);
-			if (pfn)
-				return vmf_insert_pfn_prot(vma,
-					vmf->address, pfn,
+		return daxfs_map_overlay_page(vmf, data,
 					vm_get_page_prot(vma->vm_flags));
-		}
 	}
 
-	/* Read path */
-	{
-		s32 pcslot = -1;
+	if (pos >= i_size_read(inode))
+		return VM_FAULT_SIGBUS;
 
-		data = daxfs_base_file_data(info, inode, pos,
-					    PAGE_SIZE, &len, &pcslot);
+	/* Base data in the region can be mapped if it never changes */
+	if (!info->overlay && !info->pcache) {
+		size_t len;
+
+		data = daxfs_base_file_data(info, inode, pos, PAGE_SIZE, &len,
+					    NULL);
 		if (IS_ERR(data))
 			return VM_FAULT_SIGBUS;
+		if (data && IS_ALIGNED((unsigned long)data, PAGE_SIZE)) {
+			unsigned long pfn = daxfs_data_to_pfn(info, data);
 
-		/*
-		 * Page-aligned data: use direct PFN mapping.
-		 * Never use PFN mapping for pcache data (can be evicted).
-		 */
-		if (data &&
-		    IS_ALIGNED((unsigned long)data, PAGE_SIZE) &&
-		    !daxfs_is_pcache_data(info, data)) {
-			daxfs_pcache_put_page(info, pcslot);
-			pfn = daxfs_data_to_pfn(info, data);
 			if (pfn)
 				return vmf_insert_pfn_prot(vma, vmf->address,
 							   pfn,
 							   vma->vm_page_prot);
 		}
-
-		/* Non-page-aligned base image data, or pcache data */
-		return daxfs_fault_copy(vmf, info, data, len, pcslot);
 	}
+
+	data = daxfs_overlay_get_page_cached(info, inode, vmf->pgoff);
+	if (!data) {
+		ret = daxfs_map_cached_page(vmf);
+		if (ret)
+			return ret;
+		data = daxfs_overlay_get_page_cached(info, inode, vmf->pgoff);
+	}
+	return daxfs_map_overlay_page(vmf, data, vma->vm_page_prot);
 }
 
 /*
@@ -856,7 +901,6 @@ static vm_fault_t daxfs_dax_mkwrite(struct vm_fault *vmf)
 	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
 	loff_t pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
 	void *data;
-	unsigned long pfn;
 
 	if (!(vma->vm_flags & VM_SHARED))
 		return VM_FAULT_SIGBUS;
@@ -865,17 +909,13 @@ static vm_fault_t daxfs_dax_mkwrite(struct vm_fault *vmf)
 		return VM_FAULT_SIGBUS;
 
 	data = daxfs_fault_overlay_page(info, inode, pos);
-	if (!data || !IS_ALIGNED((unsigned long)data, PAGE_SIZE))
-		return VM_FAULT_SIGBUS;
-
-	pfn = daxfs_data_to_pfn(info, data);
-	if (!pfn)
+	if (!data)
 		return VM_FAULT_SIGBUS;
 
 	zap_special_vma_range(vma, vmf->address, PAGE_SIZE);
 
-	return vmf_insert_pfn_prot(vma, vmf->address, pfn,
-			vm_get_page_prot(vma->vm_flags));
+	return daxfs_map_overlay_page(vmf, data,
+				      vm_get_page_prot(vma->vm_flags));
 }
 
 static const struct vm_operations_struct daxfs_dax_vm_ops = {
@@ -975,7 +1015,7 @@ long daxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return -ENOTTY;
 }
 
-/* Only private mappings of base image data use the page cache */
+/* Only mappings use the page cache, for data that is not in the overlay */
 static int daxfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;

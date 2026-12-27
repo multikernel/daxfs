@@ -480,16 +480,6 @@ restart:
 	goto restart;
 }
 
-bool daxfs_is_pcache_data(struct daxfs_info *info, void *ptr)
-{
-	struct daxfs_pcache *pc = info->pcache;
-
-	if (!pc || !ptr)
-		return false;
-	return ptr >= pc->data &&
-	       ptr < pc->data + (u64)pc->slot_count * pc->block_size;
-}
-
 /*
  * Ensure the backing_array is large enough for the given ino.
  */

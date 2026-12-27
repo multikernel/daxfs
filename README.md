@@ -217,6 +217,7 @@ DAXFS uses a flat directory format designed for safe handling of untrusted image
 
 - No mknod support (device nodes, FIFOs, sockets not supported)
 - Access times are not stored, and writes through a shared mapping do not update the modification time
+- A shared mapping that has read a page keeps the old data if another kernel is the first to write to that page, until it is mapped again
 - Filename max 255 characters (matches VFS NAME_MAX)
 - Overlay pool entries are recycled via per-type free lists, but the pool itself is not compacted
 - Files are limited to about 1G pages (4TB with 4KB pages) on images with an overlay or a page cache; in split mode the limit applies to the whole backing file
