@@ -16,11 +16,11 @@
 #define DAXFS_IOC_GET_DMABUF	_IO('D', 1)	/* Get dma-buf fd for this mount */
 
 #define DAXFS_SUPER_MAGIC	0x64617835	/* "dax5" */
-#define DAXFS_VERSION		8
+#define DAXFS_VERSION		9
 #define DAXFS_MIN_BLOCK_SIZE	4096	/* Minimum (superblock/header padding) */
 #define DAXFS_INODE_SIZE	64
 #define DAXFS_NAME_MAX		255
-#define DAXFS_DIRENT_SIZE	(16 + DAXFS_NAME_MAX)	/* ino + mode + name_len + reserved + name */
+#define DAXFS_DIRENT_SIZE	272
 #define DAXFS_ROOT_INO		1
 
 /*
@@ -112,8 +112,10 @@ struct daxfs_dirent {
 	__le32 mode;			/* Child file type and permissions */
 	__le16 name_len;		/* Actual name length */
 	__u8   reserved[6];		/* Padding */
-	char   name[DAXFS_NAME_MAX];	/* Name (not null-terminated, use name_len) */
+	char   name[DAXFS_NAME_MAX + 1]; /* Name (not null-terminated, use name_len) */
 };
+_Static_assert(sizeof(struct daxfs_dirent) == DAXFS_DIRENT_SIZE,
+	       "directories are arrays of struct daxfs_dirent");
 
 /*
  * ============================================================================
