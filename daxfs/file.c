@@ -448,11 +448,12 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 		u64 pgoff = pos >> PAGE_SHIFT;
 		u32 intra = pos & (PAGE_SIZE - 1);
 		size_t chunk = min(len, (size_t)(PAGE_SIZE - intra));
-		size_t copied;
+		size_t copied = 0;
 		void *page;
 
 		page = daxfs_overlay_get_page_cached(info, inode, pgoff);
 		if (!page) {
+			void *new_page;
 			u64 pool_off;
 
 			/* Allocate new overlay page (pool only, not published) */
@@ -463,9 +464,18 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 
 			/*
 			 * Fill new overlay page before publishing.
-			 * Full-page writes need no base data copy.
+			 * Full-page writes need no base data copy, unless
+			 * the user data turns out to be incomplete.
 			 */
-			if (chunk < PAGE_SIZE) {
+			if (chunk == PAGE_SIZE) {
+				copied = daxfs_copy_from_iter(info, page,
+							      chunk, from);
+				if (copied != chunk) {
+					iov_iter_revert(from, copied);
+					copied = 0;
+				}
+			}
+			if (!copied) {
 				size_t base_len = 0;
 				void *base_data;
 				s32 pcslot = -1;
@@ -488,9 +498,15 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 			}
 
 			/* Publish to hash table AFTER COW is complete */
+			new_page = page;
 			page = daxfs_overlay_publish_page(info, inode->i_ino,
 							  pgoff, pool_off,
-							  page);
+							  new_page);
+			if (page != new_page) {
+				/* No space, or another host was faster */
+				iov_iter_revert(from, copied);
+				copied = 0;
+			}
 			if (!page)
 				return total ? total : -ENOSPC;
 
@@ -498,7 +514,9 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 				 GFP_KERNEL);
 		}
 
-		copied = daxfs_copy_from_iter(info, page + intra, chunk, from);
+		if (!copied)
+			copied = daxfs_copy_from_iter(info, page + intra,
+						      chunk, from);
 		daxfs_drop_private_copies(inode, pos, chunk);
 		if (copied != chunk)
 			return total ? total : -EFAULT;
