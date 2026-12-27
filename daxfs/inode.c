@@ -21,6 +21,7 @@ struct inode *daxfs_alloc_inode(struct super_block *sb)
 
 	di->raw = NULL;
 	di->data_offset = 0;
+	di->cache_no_base = false;
 	xa_init(&di->ovl_pages);
 
 	return &di->vfs_inode;

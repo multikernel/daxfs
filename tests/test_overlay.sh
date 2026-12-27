@@ -997,6 +997,26 @@ test_empty_key_collision() {
     pass "File name cannot pose as file data"
 }
 
+test_mappings() {
+    run_test "Memory mappings"
+
+    if [ ! -x "$SCRIPT_DIR/test_mmap" ]; then
+        skip "test_mmap not built"
+        return
+    fi
+
+    # Deleted files keep their space, so do not take it from other tests
+    ensure_unmounted
+    "$MKDAXFS" --empty -H "$HEAP_DEV" -s 256M -m "$MNT" \
+        || { fail "Memory mappings" "mkdaxfs failed"; return; }
+
+    local out
+    out=$("$SCRIPT_DIR/test_mmap" "$MNT" 2>&1) \
+        || { fail "Memory mappings" "$(echo "$out" | grep FAIL)"; return; }
+
+    pass "Memory mappings"
+}
+
 test_empty_rename_atomic() {
     run_test "Replacing a file never leaves its name missing"
 
@@ -1362,6 +1382,7 @@ main() {
     test_readdir_large_base
     test_readdir_no_space
     test_large_dir
+    test_mappings
     test_split_only_empty_files
     test_rename_no_space
 

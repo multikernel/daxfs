@@ -957,6 +957,131 @@ out_close:
 	cleanup_file(TEST_FILE);
 }
 
+/*
+ * Test 16: a mapping that has read a page must see what is written to it
+ * through another mapping
+ */
+static void test_shared_sees_shared_write(const char *name)
+{
+	char path[256];
+	volatile char *reader, *writer;
+	char old;
+	int fd;
+
+	TEST_START(name ? "MAP_SHARED sees write to other mapping (base)" :
+			  "MAP_SHARED sees write to other mapping (hole)");
+	test_path(path, sizeof(path), name ? name : TEST_FILE);
+
+	fd = open(path, O_RDWR | (name ? 0 : O_CREAT | O_TRUNC), 0644);
+	if (fd < 0) {
+		TEST_FAIL("open: %s", strerror(errno));
+		return;
+	}
+	if (!name && ftruncate(fd, 2 * PAGE_SIZE) < 0) {
+		TEST_FAIL("ftruncate: %s", strerror(errno));
+		goto out_close;
+	}
+
+	/* Other tests write to the first page of the base file */
+	reader = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, fd,
+		      PAGE_SIZE);
+	writer = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		      PAGE_SIZE);
+	if (reader == MAP_FAILED || writer == MAP_FAILED) {
+		TEST_FAIL("mmap: %s", strerror(errno));
+		goto out_close;
+	}
+
+	old = reader[0];
+	writer[0] = old + 1;
+	if (reader[0] == (char)(old + 1))
+		TEST_PASS();
+	else
+		TEST_FAIL("still reads %#x", reader[0]);
+
+	munmap((void *)reader, PAGE_SIZE);
+	munmap((void *)writer, PAGE_SIZE);
+out_close:
+	close(fd);
+	if (!name)
+		cleanup_file(TEST_FILE);
+}
+
+/*
+ * Test 17: the same while the pages are read for the first time. A stale
+ * page that is mapped after the write would stay for good.
+ */
+#define RACE_PAGES	4096
+
+/* Wait until the other side is at page @i too */
+static void race_meet(volatile int *mine, volatile int *other, int i)
+{
+	__atomic_store_n(mine, i, __ATOMIC_SEQ_CST);
+	while (__atomic_load_n(other, __ATOMIC_SEQ_CST) < i)
+		;
+}
+
+static void test_shared_write_races_read(void)
+{
+	size_t size = RACE_PAGES * PAGE_SIZE;
+	volatile char *reader, *writer;
+	volatile int *at;
+	int i, fd, stale = 0;
+	char path[256];
+	pid_t pid;
+
+	TEST_START("MAP_SHARED sees write that races with the first read");
+	test_path(path, sizeof(path), TEST_FILE);
+
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0 || ftruncate(fd, size) < 0) {
+		TEST_FAIL("create: %s", strerror(errno));
+		return;
+	}
+	reader = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	writer = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	at = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,
+		  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (reader == MAP_FAILED || writer == MAP_FAILED || at == MAP_FAILED) {
+		TEST_FAIL("mmap: %s", strerror(errno));
+		goto out;
+	}
+	at[0] = at[1] = -1;
+
+	pid = fork();
+	if (pid < 0) {
+		TEST_FAIL("fork: %s", strerror(errno));
+		goto out;
+	}
+	if (pid == 0) {
+		for (i = 0; i < RACE_PAGES; i++) {
+			race_meet(&at[0], &at[1], i);
+			writer[i * PAGE_SIZE] = 1;
+		}
+		/* No faults here, so nothing gets to fix a stale page */
+		race_meet(&at[0], &at[1], RACE_PAGES);
+		for (i = 0; i < RACE_PAGES; i++)
+			writer[i * PAGE_SIZE] = 2;
+		_exit(0);
+	}
+	for (i = 0; i < RACE_PAGES; i++) {
+		race_meet(&at[1], &at[0], i);
+		(void)reader[i * PAGE_SIZE];
+	}
+	race_meet(&at[1], &at[0], RACE_PAGES);
+	waitpid(pid, NULL, 0);
+
+	for (i = 0; i < RACE_PAGES; i++)
+		stale += reader[i * PAGE_SIZE] != 2;
+	if (stale)
+		TEST_FAIL("%d of %d pages are stale", stale, RACE_PAGES);
+	else
+		TEST_PASS();
+out:
+	close(fd);
+	cleanup_file(TEST_FILE);
+}
+
 int main(int argc, char *argv[])
 {
 	if (argc != 2 && argc != 3) {
@@ -990,9 +1115,12 @@ int main(int argc, char *argv[])
 	test_map_private_sees_write(NULL);
 	test_shared_write_after_read(0);
 	test_shared_write_after_read(1);
+	test_shared_sees_shared_write(NULL);
+	test_shared_write_races_read();
 	if (base_file) {
 		test_map_private_page_cache();
 		test_map_private_sees_write(base_file);
+		test_shared_sees_shared_write(base_file);
 	}
 
 	printf("\n========================================\n");
