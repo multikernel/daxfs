@@ -1093,7 +1093,8 @@ u64 daxfs_overlay_alloc_ino(struct daxfs_info *info)
  * Try to emit a single dirent entry for readdir.
  * Returns false if dir_emit() signals buffer full (caller should stop).
  */
-static bool overlay_emit_dirent(struct daxfs_ovl_dirent_entry *de,
+static bool overlay_emit_dirent(struct daxfs_info *info,
+				struct daxfs_ovl_dirent_entry *de,
 				u64 parent_ino, struct dir_context *ctx,
 				loff_t *pos)
 {
@@ -1110,10 +1111,14 @@ static bool overlay_emit_dirent(struct daxfs_ovl_dirent_entry *de,
 	if (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE)
 		return true;
 
+	name_len = le16_to_cpu(de->name_len);
+	/* daxfs_iterate() has emitted the names from the base image */
+	if (daxfs_name_exists_base(info, parent_ino, de->name, name_len, NULL))
+		return true;
+
 	if (*pos >= ctx->pos) {
 		mode = le32_to_cpu(de->child_mode);
 		ino = le64_to_cpu(de->child_ino);
-		name_len = le16_to_cpu(de->name_len);
 
 		switch (mode & S_IFMT) {
 		case S_IFREG: dtype = DT_REG; break;
@@ -1205,7 +1210,7 @@ int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 		if (!de)
 			return -EIO;
 
-		if (!overlay_emit_dirent(de, parent_ino, ctx, pos))
+		if (!overlay_emit_dirent(info, de, parent_ino, ctx, pos))
 			return 0;
 
 		off = daxfs_load_once64(ovl->mem_model, &de->dir_next);
