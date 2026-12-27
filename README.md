@@ -155,8 +155,8 @@ no locks.
 - **Entry types**: inode metadata, data pages (4KB COW), directory entries with tombstone deletion
 
 Key encoding (63 bits, the top 3 hold the entry type so that keys of different types never match):
-- **Data**: `(ino << 20) | pgoff` (up to 1M pages per file)
-- **Inode**: `(ino << 20) | 0xFFFFF` (sentinel pgoff)
+- **Data**: `(ino << 30) | pgoff` (up to 1G pages per file)
+- **Inode**: `(ino << 30) | 0x3FFFFFFF` (sentinel pgoff)
 - **Dirent**: `FNV-1a(parent_ino, name)` (60-bit hash)
 
 Read path: overlay → base image → pcache (backing store).
@@ -172,13 +172,13 @@ hardware coherence (CXL 3.0) and is gated future work; see
 [Coherence model](docs/COHERENCE.md).
 
 - **3-state machine**: FREE → PENDING → VALID, all transitions via `cmpxchg`
-- **Multi-file tags**: `tag = (ino << 20) | pgoff`, multiple backing files share one cache
+- **Multi-file tags**: `tag = (ino << 30) | pgoff`, multiple backing files share one cache
 - **Host fills, spawns wait**: host kernel reads backing file into PENDING slots; spawn kernels busy-poll until VALID
 - **Pre-warming**: `mkdaxfs` pre-populates cache slots at image creation time
 
 ## On-Disk Format
 
-Defined in `include/daxfs_format.h` (version 7).
+Defined in `include/daxfs_format.h` (version 8).
 
 | Region | Content |
 |--------|---------|
@@ -218,5 +218,5 @@ DAXFS uses a flat directory format designed for safe handling of untrusted image
 - No mknod support (device nodes, FIFOs, sockets not supported)
 - Filename max 255 characters (matches VFS NAME_MAX)
 - Overlay pool entries are recycled via per-type free lists, but the pool itself is not compacted
-- Multi-file pcache tag supports up to ~1M pages per file (4GB with 4KB pages)
+- Files are limited to about 1G pages (4TB with 4KB pages) on images with an overlay or a page cache; in split mode the limit applies to the whole backing file
 - Overlay hash table size is fixed at creation time

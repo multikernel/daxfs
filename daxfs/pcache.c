@@ -7,7 +7,7 @@
  * kernels via hardware coherence with no software coherency protocol. Cross-
  * host CXL sharing requires hardware coherence; see docs/COHERENCE.md.
  *
- * Multi-file support: tags encode (ino << 20 | pgoff), so each cache
+ * Multi-file support: tags encode (ino, pgoff), so each cache
  * slot is associated with a specific file and page offset. Multiple
  * backing files can be registered, each associated with an inode number.
  *
@@ -285,13 +285,13 @@ void *daxfs_pcache_get_page(struct daxfs_info *info, u64 ino, u64 pgoff,
 		return ERR_PTR(-ENOENT);
 
 	/*
-	 * PCACHE_TAG_MAKE packs pgoff into the low 20 bits. A pgoff past
-	 * DAXFS_OVL_MAX_PGOFF would alias an earlier page's slot (identical
+	 * PCACHE_TAG_MAKE packs pgoff into DAXFS_PGOFF_BITS. A pgoff past
+	 * DAXFS_MAX_PGOFF would alias an earlier page's slot (identical
 	 * tag) and, on fill, read the wrong backing offset, silently
 	 * returning corrupt data. Reject it, mirroring daxfs_overlay_get_page().
 	 * mkdaxfs refuses to build such images; this guards malformed ones.
 	 */
-	if (unlikely(pgoff > DAXFS_OVL_MAX_PGOFF))
+	if (unlikely(pgoff > DAXFS_MAX_PGOFF))
 		return ERR_PTR(-EFBIG);
 
 	slot_idx = pcache_hash(pc, desired_tag);
@@ -714,6 +714,13 @@ int daxfs_pcache_init(struct daxfs_info *info, const char *backing_path)
 	if (le32_to_cpu(hdr->magic) != DAXFS_PCACHE_MAGIC) {
 		pr_err("daxfs: invalid pcache magic 0x%x\n",
 		       le32_to_cpu(hdr->magic));
+		kfree(pc);
+		return -EINVAL;
+	}
+
+	if (le32_to_cpu(hdr->version) != DAXFS_PCACHE_VERSION) {
+		pr_err("daxfs: unsupported pcache version %u (expected %u)\n",
+		       le32_to_cpu(hdr->version), DAXFS_PCACHE_VERSION);
 		kfree(pc);
 		return -EINVAL;
 	}

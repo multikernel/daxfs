@@ -647,6 +647,63 @@ test_overlay_truncate_base() {
     pass "Truncate discards base image data"
 }
 
+test_overlay_wide_offsets() {
+    run_test "File offsets past page 1M"
+
+    local f="$MNT/wide.bin" page=1048576
+
+    printf 'LOW' > "$f" &&
+        printf 'HIGH' | dd of="$f" bs="$PAGE_SIZE" seek="$page" conv=notrunc status=none \
+        || { fail "Wide offsets" "Failed to write past page $page"; return; }
+
+    if [ "$(head -c 3 "$f")" != LOW ] ||
+       [ "$(dd if="$f" bs="$PAGE_SIZE" skip="$page" status=none)" != HIGH ]; then
+        fail "Wide offsets" "Pages $page apart are mixed up"
+        return
+    fi
+
+    truncate -s $((PAGE_SIZE * 1073000000)) "$f" && truncate -s 3 "$f" &&
+        truncate -s $((PAGE_SIZE * page + 4)) "$f" \
+        || { fail "Wide offsets" "Failed to truncate"; return; }
+
+    if [ "$(head -c 3 "$f")" != LOW ] ||
+       [ -n "$(dd if="$f" bs="$PAGE_SIZE" skip="$page" status=none | tr -d '\0')" ]; then
+        fail "Wide offsets" "Wrong data after truncate"
+        return
+    fi
+
+    if truncate -s $((PAGE_SIZE * 1073741824)) "$f" 2>/dev/null; then
+        fail "Wide offsets" "File grew past the limit"
+        return
+    fi
+
+    rm -f "$f"
+    pass "File offsets past page 1M"
+}
+
+test_export_wide_offsets() {
+    run_test "Page cache offsets past page 1M"
+
+    local src="$TEST_DIR/export_source" page=1048576
+
+    ensure_unmounted
+    mkdir -p "$src" &&
+        printf 'LOW' > "$src/big" &&
+        printf 'HIGH' | dd of="$src/big" bs="$PAGE_SIZE" seek="$page" conv=notrunc status=none \
+        || { fail "Export wide offsets" "Failed to create source"; return; }
+
+    "$MKDAXFS" -X -d "$src" -H "$HEAP_DEV" -s "$IMAGE_SIZE" -m "$MNT" -V \
+        || { fail "Export wide offsets" "mkdaxfs failed"; return; }
+
+    if [ "$(head -c 3 "$MNT/big")" != LOW ] ||
+       [ "$(dd if="$MNT/big" bs="$PAGE_SIZE" skip="$page" status=none)" != HIGH ]; then
+        fail "Export wide offsets" "Pages $page apart are mixed up"
+        return
+    fi
+
+    pass "Page cache offsets past page 1M"
+}
+
 #
 # Empty mode tests
 #
@@ -761,7 +818,7 @@ test_empty_parallel_create() {
 test_empty_key_collision() {
     run_test "File name cannot pose as file data"
 
-    local name=$'\x70\x4c\x7d\x01\xd0\x71\x64\x1f\x1f\x5e\x03\x18\x23\x30\xb4\x46\x13\x4f\xfc\xf4'
+    local name=$'\x2a\x28\xce\xd2\x11\x51\x09\x03\x37\xf0\x36\x29\x5f\x3c\x3a\x5a\x31\x4f\x4d\x40'
 
     truncate -s 4096 "$MNT/victim" && touch "$MNT/$name" \
         || { fail "Key collision" "Failed to create files"; return; }
@@ -961,6 +1018,8 @@ main() {
     test_overlay_extend_base_read
     test_overlay_truncate_zeroes
     test_overlay_truncate_base
+    test_overlay_wide_offsets
+    test_export_wide_offsets
 
     # Empty mode tests
     setup_empty

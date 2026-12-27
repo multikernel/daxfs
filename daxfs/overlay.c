@@ -534,11 +534,44 @@ void *daxfs_overlay_get_page(struct daxfs_info *info, u64 ino, u64 pgoff)
 	if (!ovl)
 		return NULL;
 
-	if (pgoff > DAXFS_OVL_MAX_PGOFF)
+	if (pgoff > DAXFS_MAX_PGOFF)
 		return NULL;
 
 	key = DAXFS_OVL_KEY_DATA(ino, pgoff);
 	return overlay_lookup(ovl, info, key);
+}
+
+/*
+ * Zero every overlay page of @ino from page @first up to but not including
+ * @end. A sparse file can span far more pages than the table has buckets,
+ * so walk whichever is shorter.
+ */
+void daxfs_overlay_zero_pages(struct daxfs_info *info, u64 ino, u64 first,
+			      u64 end)
+{
+	struct daxfs_overlay *ovl = info->overlay;
+	bool by_bucket = end > first && end - first > ovl->bucket_count;
+	u64 i, n = by_bucket ? ovl->bucket_count : end;
+
+	for (i = by_bucket ? 0 : first; i < n; i++) {
+		u64 pgoff = i;
+		void *page;
+
+		cond_resched();
+		if (by_bucket) {
+			u64 sk = bucket_read(ovl, &ovl->buckets[i]);
+
+			pgoff = DAXFS_OVL_KEY_PGOFF(DAXFS_OVL_KEY(sk));
+			if (sk != DAXFS_OVL_MAKE(DAXFS_OVL_USED,
+						 DAXFS_OVL_KEY_DATA(ino, pgoff)) ||
+			    pgoff < first || pgoff >= end)
+				continue;
+		}
+
+		page = daxfs_overlay_get_page(info, ino, pgoff);
+		if (page)
+			memset(page, 0, PAGE_SIZE);
+	}
 }
 
 /*
@@ -561,7 +594,7 @@ void *daxfs_overlay_alloc_page(struct daxfs_info *info, u64 ino, u64 pgoff,
 	if (!ovl)
 		return NULL;
 
-	if (pgoff > DAXFS_OVL_MAX_PGOFF)
+	if (pgoff > DAXFS_MAX_PGOFF)
 		return NULL;
 
 	pool_off = overlay_pool_alloc(ovl, info->block_size,
@@ -635,7 +668,7 @@ int daxfs_overlay_alloc_pages_batch(struct daxfs_info *info, u64 ino,
 		u64 pgoff = start_pgoff + i;
 		u64 pool_off = base_pool_off + info->block_size * i;
 
-		if (pgoff > DAXFS_OVL_MAX_PGOFF) {
+		if (pgoff > DAXFS_MAX_PGOFF) {
 			pages[i] = NULL;
 			pool_offs[i] = (u64)-1;
 			continue;
@@ -1061,7 +1094,7 @@ int daxfs_overlay_delete_dirent(struct daxfs_info *info,
 }
 
 /*
- * Allocate a new inode number (atomic).
+ * Allocate a new inode number (atomic). Returns 0 if none is left.
  */
 u64 daxfs_overlay_alloc_ino(struct daxfs_info *info)
 {
@@ -1075,6 +1108,8 @@ u64 daxfs_overlay_alloc_ino(struct daxfs_info *info)
 	hdr = ovl->header;
 	do {
 		old_ino = daxfs_load_once64(ovl->mem_model, &hdr->next_ino);
+		if (old_ino > DAXFS_MAX_INO)
+			return 0;
 		new_ino = old_ino + 1;
 	} while (daxfs_cas64(ovl->mem_model, &hdr->next_ino,
 			     old_ino, new_ino) != old_ino);

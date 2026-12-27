@@ -253,6 +253,8 @@ extern int daxfs_overlay_set_inode(struct daxfs_info *info, u64 ino,
 				   const struct daxfs_ovl_inode_entry *ie);
 extern void *daxfs_overlay_get_page(struct daxfs_info *info, u64 ino,
 				    u64 pgoff);
+extern void daxfs_overlay_zero_pages(struct daxfs_info *info, u64 ino,
+				     u64 first, u64 end);
 extern void *daxfs_overlay_alloc_page(struct daxfs_info *info, u64 ino,
 				      u64 pgoff, u64 *pool_off_out);
 extern void *daxfs_overlay_publish_page(struct daxfs_info *info, u64 ino,

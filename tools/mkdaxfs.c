@@ -290,6 +290,12 @@ static int calculate_offsets(bool split, bool export)
 					  block_size);
 	uint64_t back_offset = 0;
 
+	if (split && file_count > PCACHE_MAX_INO) {
+		fprintf(stderr, "Error: too many files for split mode (max %llu)\n",
+			(unsigned long long)PCACHE_MAX_INO);
+		return -1;
+	}
+
 	for (e = files_head; e; e = e->next) {
 		if (S_ISREG(e->st.st_mode)) {
 			if (e->is_hardlink) {
@@ -315,8 +321,8 @@ static int calculate_offsets(bool split, bool export)
 
 			/*
 			 * Split/export mode addresses file data through the
-			 * pcache, whose tag packs the page offset into 20 bits
-			 * (DAXFS_OVL_MAX_PGOFF). The last page of this file is
+			 * pcache, whose tag holds page offsets up to
+			 * DAXFS_MAX_PGOFF. The last page of this file is
 			 * at (data_offset + size - 1) / block_size: in export
 			 * mode data_offset is 0 so this is the per-file offset;
 			 * in split mode it is the cumulative backing offset.
@@ -329,14 +335,14 @@ static int calculate_offsets(bool split, bool export)
 					 (uint64_t)e->st.st_size - 1) /
 					block_size;
 
-				if (last_pgoff > DAXFS_OVL_MAX_PGOFF) {
+				if (last_pgoff > DAXFS_MAX_PGOFF) {
 					fprintf(stderr,
 						"Error: '%s' exceeds the split-mode addressable limit "
 						"(page offset %llu > max %llu, ~%llu bytes)\n",
 						e->path,
 						(unsigned long long)last_pgoff,
-						(unsigned long long)DAXFS_OVL_MAX_PGOFF,
-						(unsigned long long)((DAXFS_OVL_MAX_PGOFF + 1) *
+						(unsigned long long)DAXFS_MAX_PGOFF,
+						(unsigned long long)((DAXFS_MAX_PGOFF + 1) *
 								     (uint64_t)block_size));
 					return -1;
 				}
