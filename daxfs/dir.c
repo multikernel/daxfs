@@ -243,10 +243,35 @@ static int daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 }
 #endif
 
+/* Account for a name of @inode that is gone */
+static void daxfs_drop_link(struct inode *inode)
+{
+	struct daxfs_ovl_inode_entry *oie;
+
+	drop_nlink(inode);
+
+	/*
+	 * Persist the decremented link count so a hard-linked inode reports
+	 * the right nlink after remount. Only meaningful when an overlay
+	 * inode entry exists (it always does for a still-referenced inode
+	 * that was created or hard-linked in the overlay).
+	 */
+	oie = daxfs_overlay_get_inode(DAXFS_SB(inode->i_sb), inode->i_ino);
+	if (oie) {
+		WRITE_ONCE(oie->nlink, cpu_to_le32(inode->i_nlink));
+		smp_wmb();
+	}
+
+	/* Do not spend an overlay entry on a base inode that is going away */
+	if (inode->i_nlink)
+		daxfs_touch(inode, ATTR_CTIME);
+	else
+		inode_set_ctime_current(inode);
+}
+
 static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 {
 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct inode *inode = d_inode(dentry);
 	int ret;
 
 	if (!info->overlay)
@@ -258,29 +283,7 @@ static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 	if (ret)
 		return ret;
 
-	drop_nlink(inode);
-
-	/*
-	 * Persist the decremented link count so a hard-linked inode reports
-	 * the right nlink after remount. Only meaningful when an overlay
-	 * inode entry exists (it always does for a still-referenced inode
-	 * that was created or hard-linked in the overlay).
-	 */
-	{
-		struct daxfs_ovl_inode_entry *oie;
-
-		oie = daxfs_overlay_get_inode(info, inode->i_ino);
-		if (oie) {
-			WRITE_ONCE(oie->nlink, cpu_to_le32(inode->i_nlink));
-			smp_wmb();
-		}
-	}
-
-	/* Do not spend an overlay entry on a base inode that is going away */
-	if (inode->i_nlink)
-		daxfs_touch(inode, ATTR_CTIME);
-	else
-		inode_set_ctime_current(inode);
+	daxfs_drop_link(d_inode(dentry));
 	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 
 	return 0;
@@ -456,11 +459,15 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
 }
 
 /*
- * Rename: create new dirent FIRST, then delete old.
+ * Rename: point the new name at the inode FIRST, then delete the old name.
  *
  * Ordering matters for crash safety: if we crash between the two
  * overlay operations, the file is visible in both locations (harmless
  * duplication) rather than invisible in both (data loss).
+ *
+ * A new name that exists switches from one inode to the other in a single
+ * store, so at no time is it missing. Programs commit a file by renaming it
+ * over the last version, and rely on this.
  */
 static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 			struct dentry *old_dentry, struct inode *new_dir,
@@ -477,15 +484,10 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	if (flags & ~RENAME_NOREPLACE)
 		return -EINVAL;
 
-	if (target) {
-		if (flags & RENAME_NOREPLACE)
-			return -EEXIST;
-		ret = daxfs_unlink(new_dir, new_dentry);
-		if (ret)
-			return ret;
-	}
+	if (target && (flags & RENAME_NOREPLACE))
+		return -EEXIST;
 
-	/* Step 1: Create new dirent (file becomes visible in new location) */
+	/* Step 1: Set new dirent (file becomes visible in new location) */
 	ret = daxfs_overlay_create_dirent(info, new_dir->i_ino, inode->i_ino,
 					  inode->i_mode,
 					  new_dentry->d_name.name,
@@ -497,9 +499,23 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	ret = daxfs_overlay_delete_dirent(info, old_dir->i_ino,
 					  old_dentry->d_name.name,
 					  old_dentry->d_name.len);
-	if (ret)
+	if (ret) {
+		/* Undo step 1. Its dirent exists, so this needs no space. */
+		if (target)
+			daxfs_overlay_create_dirent(info, new_dir->i_ino,
+						    target->i_ino,
+						    target->i_mode,
+						    new_dentry->d_name.name,
+						    new_dentry->d_name.len);
+		else
+			daxfs_overlay_delete_dirent(info, new_dir->i_ino,
+						    new_dentry->d_name.name,
+						    new_dentry->d_name.len);
 		return ret;
+	}
 
+	if (target)
+		daxfs_drop_link(target);
 	daxfs_touch(inode, ATTR_CTIME);
 	daxfs_touch(old_dir, ATTR_MTIME | ATTR_CTIME);
 	if (new_dir != old_dir)

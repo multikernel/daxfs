@@ -902,6 +902,61 @@ test_empty_key_collision() {
     pass "File name cannot pose as file data"
 }
 
+test_empty_rename_atomic() {
+    run_test "Replacing a file never leaves its name missing"
+
+    if [ ! -x "$SCRIPT_DIR/test_rename" ]; then
+        skip "test_rename not built"
+        return
+    fi
+
+    local out
+    out=$("$SCRIPT_DIR/test_rename" "$MNT" 2>&1) \
+        || { fail "Atomic rename" "$out"; return; }
+
+    pass "Replacing a file never leaves its name missing"
+}
+
+# Use up the overlay pool, down to the last directory entry
+fill_pool() {
+    local i=0
+
+    dd if=/dev/zero of="$MNT/fill" bs="$PAGE_SIZE" status=none 2>/dev/null || true
+    while touch "$MNT/fill$i" 2>/dev/null; do
+        i=$((i + 1))
+    done
+}
+
+test_rename_no_space() {
+    run_test "Failed rename leaves both files alone"
+
+    ensure_unmounted
+    "$MKDAXFS" -d "$SPLIT_SOURCE" -H "$HEAP_DEV" -s "$IMAGE_SIZE" -O 1M \
+        -m "$MNT" -o "$BACKING_FILE" \
+        || { fail "Rename without space" "mkdaxfs failed"; return; }
+
+    # file_2 needs a new entry, target already has one
+    echo target > "$MNT/target"
+    fill_pool
+
+    if mv "$MNT/file_1.txt" "$MNT/file_2.txt" 2>/dev/null ||
+       mv "$MNT/file_3.txt" "$MNT/target" 2>/dev/null; then
+        fail "Rename without space" "Rename found space in a full pool"
+        return
+    fi
+
+    drop_inodes
+    if ! cmp "$MNT/file_1.txt" "$SPLIT_SOURCE/file_1.txt" ||
+       ! cmp "$MNT/file_2.txt" "$SPLIT_SOURCE/file_2.txt" ||
+       ! cmp "$MNT/file_3.txt" "$SPLIT_SOURCE/file_3.txt" ||
+       [ "$(cat "$MNT/target")" != target ]; then
+        fail "Rename without space" "A file changed or went missing"
+        return
+    fi
+
+    pass "Failed rename leaves both files alone"
+}
+
 #
 # Inspect tests
 #
@@ -1095,6 +1150,8 @@ main() {
     test_empty_write
     test_empty_readdir
     test_empty_parallel_create
+    test_empty_rename_atomic
+    test_rename_no_space
 
     # Inspect tests
     setup_inspect
