@@ -1001,6 +1001,33 @@ test_empty_readdir_changes() {
     check_scan "Scan of an overlay directory while it changes" "$MNT/scan"
 }
 
+test_readdir_large_base() {
+    run_test "Large base directories are listed in full"
+
+    local src="$TEST_DIR/large_source" d
+
+    for d in a b; do
+        mkdir -p "$src/$d"
+        (cd "$src/$d" && seq -f "$d%g" "$SCAN_FILES" | xargs touch)
+    done
+    echo data > "$src/data"
+
+    ensure_unmounted
+    "$MKDAXFS" -d "$src" -H "$HEAP_DEV" -s "$IMAGE_SIZE" -m "$MNT" \
+        -o "$BACKING_FILE" \
+        || { fail "Large base directories" "mkdaxfs failed"; return; }
+
+    for d in a b; do
+        if ! diff <(ls "$src/$d") <(ls "$MNT/$d") > /dev/null; then
+            fail "Large base directories" \
+                 "$(ls "$MNT/$d" | wc -l) of $SCAN_FILES files listed in $d"
+            return
+        fi
+    done
+
+    pass "Large base directories are listed in full"
+}
+
 test_readdir_no_space() {
     run_test "Files created in a full overlay are listed"
 
@@ -1273,6 +1300,7 @@ main() {
     test_empty_parallel_create
     test_empty_rename_atomic
     test_empty_readdir_changes
+    test_readdir_large_base
     test_readdir_no_space
     test_rename_no_space
 
