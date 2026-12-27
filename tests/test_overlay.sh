@@ -25,6 +25,7 @@ DAXFS_INSPECT="$PROJECT_DIR/tools/daxfs-inspect"
 MODULE="$PROJECT_DIR/daxfs/daxfs.ko"
 HEAP_DEV="/dev/dma_heap/system"
 IMAGE_SIZE="128M"
+SCAN_FILES=3000
 
 # Test directories
 TEST_DIR=""
@@ -254,6 +255,8 @@ setup_split() {
     echo "Original split content" > "$SPLIT_SOURCE/modify_me.txt"
     mkdir -p "$SPLIT_SOURCE/subdir"
     echo "Nested split file" > "$SPLIT_SOURCE/subdir/nested.txt"
+    mkdir -p "$SPLIT_SOURCE/scan"
+    (cd "$SPLIT_SOURCE/scan" && seq -f "f%g" 0 $((SCAN_FILES - 1)) | xargs touch)
     ln -s hello.txt "$SPLIT_SOURCE/link_to_hello"
 
     # Create a multi-page file (at least 4 pages on any page size)
@@ -572,6 +575,30 @@ test_overlay_rename_dir() {
     fi
 
     pass "Rename onto a directory only if it is empty"
+}
+
+test_overlay_readdir_recreated() {
+    run_test "Recreated base files are listed once"
+
+    local d="$MNT/scan" listed
+
+    rm "$d/f0" "$d/f1" "$d/f2" && echo new > "$d/f0" && mkdir "$d/f1" &&
+        echo new > "$d/tmp" && mv "$d/tmp" "$d/f3" \
+        || { fail "Recreated files" "Failed to set up"; return; }
+
+    listed=$(ls "$d" | grep -xE 'f[0-3]|tmp' | tr '\n' ' ')
+    if [ "$listed" != "f0 f1 f3 " ]; then
+        fail "Recreated files" "Listed: $listed"
+        return
+    fi
+    if [ "$(ls -i "$d" | awk '$2 == "f3" { print $1 }')" != \
+         "$(stat -c %i "$d/f3")" ]; then
+        fail "Recreated files" "Listed with the inode number of the base file"
+        return
+    fi
+
+    rmdir "$d/f1"
+    pass "Recreated base files are listed once"
 }
 
 test_overlay_truncate() {
@@ -1167,6 +1194,7 @@ main() {
     test_overlay_rmdir
     test_overlay_symlink
     test_overlay_rename
+    test_overlay_readdir_recreated
     test_overlay_truncate
     test_overlay_sparse_read
     test_overlay_extend_base_read

@@ -49,8 +49,8 @@ static struct daxfs_dirent *daxfs_get_base_dirents(struct daxfs_info *info,
 /*
  * Check if name exists in base image only (no overlay checks)
  */
-static bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
-				   const char *name, int namelen, u64 *ino_out)
+bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
+			    const char *name, int namelen, u64 *ino_out)
 {
 	struct daxfs_dirent *dirents;
 	u32 dirent_count, i;
@@ -540,24 +540,30 @@ static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 
-	/* Emit entries from base image (check overlay tombstones) */
+	/*
+	 * Emit the names from the base image, as what the overlay turned them
+	 * into. daxfs_overlay_iterate_dir() leaves them out.
+	 */
 	dirents = daxfs_get_base_dirents(info, dir->i_ino, &dirent_count);
 	for (i = 0; i < dirent_count; i++) {
 		struct daxfs_dirent *de = &dirents[i];
-		u32 child_ino = le32_to_cpu(de->ino);
+		u64 child_ino = le32_to_cpu(de->ino);
 		u16 name_len = le16_to_cpu(de->name_len);
 		u32 mode = le32_to_cpu(de->mode);
 		unsigned char dtype;
 
-		/* Check if deleted in overlay */
 		if (info->overlay) {
 			struct daxfs_ovl_dirent_entry *ode;
 
 			ode = daxfs_overlay_lookup_dirent(info, dir->i_ino,
 							  de->name, name_len);
-			if (ode && (le32_to_cpu(ode->flags) &
-				    DAXFS_OVL_DIRENT_TOMBSTONE))
-				continue;
+			if (ode) {
+				if (le32_to_cpu(ode->flags) &
+				    DAXFS_OVL_DIRENT_TOMBSTONE)
+					continue;
+				child_ino = le64_to_cpu(ode->child_ino);
+				mode = le32_to_cpu(ode->child_mode);
+			}
 		}
 
 		if (pos >= ctx->pos) {

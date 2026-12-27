@@ -298,6 +298,10 @@ extern int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 extern bool daxfs_overlay_dir_has_entries(struct daxfs_info *info,
 					  u64 parent_ino);
 
+/* dir.c */
+extern bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
+				   const char *name, int namelen, u64 *ino_out);
+
 /* validate.c - image validation for untrusted images */
 extern int daxfs_validate_super(struct daxfs_info *info);
 extern int daxfs_validate_base_image(struct daxfs_info *info);
