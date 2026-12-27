@@ -529,13 +529,21 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	return 0;
 }
 
+/*
+ * A position must keep its meaning while names come and go, so it does not
+ * count the names listed so far:
+ *
+ *   0, 1               . and ..
+ *   2 + i              entry i of the base image, deleted or not
+ *   2 + base count     start of the overlay entries, see
+ *                      daxfs_overlay_iterate_dir()
+ */
 static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
 	struct daxfs_dirent *dirents;
-	u32 dirent_count, i;
-	loff_t pos = 2;  /* Start after . and .. */
+	u32 dirent_count;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
@@ -545,8 +553,8 @@ static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 	 * into. daxfs_overlay_iterate_dir() leaves them out.
 	 */
 	dirents = daxfs_get_base_dirents(info, dir->i_ino, &dirent_count);
-	for (i = 0; i < dirent_count; i++) {
-		struct daxfs_dirent *de = &dirents[i];
+	for (; ctx->pos - 2 < dirent_count; ctx->pos++) {
+		struct daxfs_dirent *de = &dirents[ctx->pos - 2];
 		u64 child_ino = le32_to_cpu(de->ino);
 		u16 name_len = le16_to_cpu(de->name_len);
 		u32 mode = le32_to_cpu(de->mode);
@@ -566,30 +574,21 @@ static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 			}
 		}
 
-		if (pos >= ctx->pos) {
-			switch (mode & S_IFMT) {
-			case S_IFREG: dtype = DT_REG; break;
-			case S_IFDIR: dtype = DT_DIR; break;
-			case S_IFLNK: dtype = DT_LNK; break;
-			default: dtype = DT_UNKNOWN; break;
-			}
-
-			if (!dir_emit(ctx, de->name, name_len, child_ino,
-				      dtype))
-				return 0;
-			ctx->pos = pos + 1;
+		switch (mode & S_IFMT) {
+		case S_IFREG: dtype = DT_REG; break;
+		case S_IFDIR: dtype = DT_DIR; break;
+		case S_IFLNK: dtype = DT_LNK; break;
+		default: dtype = DT_UNKNOWN; break;
 		}
-		pos++;
+
+		if (!dir_emit(ctx, de->name, name_len, child_ino, dtype))
+			return 0;
 	}
 
 	/* Emit entries from overlay */
-	if (info->overlay) {
-		int ret;
-
-		ret = daxfs_overlay_iterate_dir(info, dir->i_ino, ctx, &pos);
-		if (ret)
-			return ret;
-	}
+	if (info->overlay)
+		return daxfs_overlay_iterate_dir(info, dir->i_ino, ctx,
+						 2 + (loff_t)dirent_count);
 
 	return 0;
 }

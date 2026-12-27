@@ -1095,8 +1095,7 @@ u64 daxfs_overlay_alloc_ino(struct daxfs_info *info)
  */
 static bool overlay_emit_dirent(struct daxfs_info *info,
 				struct daxfs_ovl_dirent_entry *de,
-				u64 parent_ino, struct dir_context *ctx,
-				loff_t *pos)
+				u64 parent_ino, struct dir_context *ctx)
 {
 	u32 mode;
 	u64 ino;
@@ -1116,23 +1115,17 @@ static bool overlay_emit_dirent(struct daxfs_info *info,
 	if (daxfs_name_exists_base(info, parent_ino, de->name, name_len, NULL))
 		return true;
 
-	if (*pos >= ctx->pos) {
-		mode = le32_to_cpu(de->child_mode);
-		ino = le64_to_cpu(de->child_ino);
+	mode = le32_to_cpu(de->child_mode);
+	ino = le64_to_cpu(de->child_ino);
 
-		switch (mode & S_IFMT) {
-		case S_IFREG: dtype = DT_REG; break;
-		case S_IFDIR: dtype = DT_DIR; break;
-		case S_IFLNK: dtype = DT_LNK; break;
-		default: dtype = DT_UNKNOWN; break;
-		}
-
-		if (!dir_emit(ctx, de->name, name_len, ino, dtype))
-			return false;
-		ctx->pos = *pos + 1;
+	switch (mode & S_IFMT) {
+	case S_IFREG: dtype = DT_REG; break;
+	case S_IFDIR: dtype = DT_DIR; break;
+	case S_IFLNK: dtype = DT_LNK; break;
+	default: dtype = DT_UNKNOWN; break;
 	}
-	(*pos)++;
-	return true;
+
+	return dir_emit(ctx, de->name, name_len, ino, dtype);
 }
 
 /*
@@ -1180,16 +1173,21 @@ bool daxfs_overlay_dir_has_entries(struct daxfs_info *info, u64 parent_ino)
  *
  * Uses the per-directory dirent list (DIRLIST → dir_next chain) for
  * O(entries) iteration instead of scanning all hash buckets.
+ *
+ * Position @start is the head of the list, and @start + pool offset + 1 is
+ * right after the dirent at that offset. Dirents never leave the list, and
+ * new ones only go to its head, so a scan can always pick up where it was.
  */
 int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 			      u64 parent_ino,
 			      struct dir_context *ctx,
-			      loff_t *pos)
+			      loff_t start)
 {
 	struct daxfs_overlay *ovl = info->overlay;
 	u64 key;
 	struct daxfs_ovl_dirlist_entry *dl;
 	u64 off;
+	bool found = ctx->pos <= start;
 	int limit = 1 << 20; /* Guard against corrupt chains */
 
 	if (!ovl)
@@ -1210,8 +1208,14 @@ int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 		if (!de)
 			return -EIO;
 
-		if (!overlay_emit_dirent(info, de, parent_ino, ctx, pos))
-			return 0;
+		if (found) {
+			if (!overlay_emit_dirent(info, de, parent_ino, ctx))
+				return 0;
+			ctx->pos = start + off + 1;
+		} else {
+			/* The position may come from lseek(), so look for it */
+			found = ctx->pos == start + off + 1;
+		}
 
 		off = daxfs_load_once64(ovl->mem_model, &de->dir_next);
 	}

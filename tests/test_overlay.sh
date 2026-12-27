@@ -601,6 +601,26 @@ test_overlay_readdir_recreated() {
     pass "Recreated base files are listed once"
 }
 
+# Usage: check_scan NAME DIRECTORY
+check_scan() {
+    run_test "$1"
+
+    if [ ! -x "$SCRIPT_DIR/test_readdir" ]; then
+        skip "test_readdir not built"
+        return
+    fi
+
+    local out
+    out=$("$SCRIPT_DIR/test_readdir" "$2" "$SCAN_FILES" 2>&1) \
+        || { fail "$1" "$out"; return; }
+
+    pass "$1"
+}
+
+test_overlay_readdir_changes() {
+    check_scan "Scan of a base directory while it changes" "$MNT/scan"
+}
+
 test_overlay_truncate() {
     run_test "Truncate via overlay"
 
@@ -976,6 +996,11 @@ test_empty_rename_atomic() {
     pass "Replacing a file never leaves its name missing"
 }
 
+test_empty_readdir_changes() {
+    mkdir "$MNT/scan"
+    check_scan "Scan of an overlay directory while it changes" "$MNT/scan"
+}
+
 # Use up the overlay pool, down to the last directory entry
 fill_pool() {
     local i=0
@@ -1195,6 +1220,7 @@ main() {
     test_overlay_symlink
     test_overlay_rename
     test_overlay_readdir_recreated
+    test_overlay_readdir_changes
     test_overlay_truncate
     test_overlay_sparse_read
     test_overlay_extend_base_read
@@ -1212,6 +1238,7 @@ main() {
     test_empty_readdir
     test_empty_parallel_create
     test_empty_rename_atomic
+    test_empty_readdir_changes
     test_rename_no_space
 
     # Inspect tests
