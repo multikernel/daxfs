@@ -1081,6 +1081,29 @@ test_large_dir() {
     pass "File is found behind a million deleted ones"
 }
 
+test_split_only_empty_files() {
+    run_test "Split image with only empty files"
+
+    local src="$TEST_DIR/empty_files"
+
+    mkdir -p "$src"
+    touch "$src/file"
+    rm -f "$BACKING_FILE"
+
+    ensure_unmounted
+    "$MKDAXFS" -d "$src" -H "$HEAP_DEV" -s "$IMAGE_SIZE" -m "$MNT" \
+        -o "$BACKING_FILE" \
+        || { fail "Only empty files" "mkdaxfs failed"; return; }
+
+    if [ ! -f "$MNT/file" ] || [ -s "$MNT/file" ] ||
+       ! echo data > "$MNT/file" || [ "$(cat "$MNT/file")" != data ]; then
+        fail "Only empty files" "Empty file is missing or not usable"
+        return
+    fi
+
+    pass "Split image with only empty files"
+}
+
 # Use up the overlay pool, down to the last directory entry
 fill_pool() {
     local i=0
@@ -1322,6 +1345,7 @@ main() {
     test_readdir_large_base
     test_readdir_no_space
     test_large_dir
+    test_split_only_empty_files
     test_rename_no_space
 
     # Inspect tests
