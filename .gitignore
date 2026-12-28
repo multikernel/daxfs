@@ -23,6 +23,7 @@ modules.builtin.modinfo
 /tests/test_short_write
 /tests/test_corrupt
 /tests/test_splice
+/tests/test_revalidate
 
 # Release tarballs
 /daxfs-*.tar.gz

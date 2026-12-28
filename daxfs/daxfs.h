@@ -32,6 +32,14 @@ static inline unsigned int inode_state_read_once(struct inode *inode)
 }
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+static inline void set_default_d_op(struct super_block *sb,
+				    const struct dentry_operations *ops)
+{
+	sb->s_d_op = ops;
+}
+#endif
+
 struct daxfs_pcache;
 struct daxfs_overlay;
 
@@ -138,6 +146,7 @@ extern struct inode *daxfs_iget(struct super_block *sb, u64 ino);
 /* dir.c */
 extern const struct inode_operations daxfs_dir_inode_ops;
 extern const struct file_operations daxfs_dir_ops;
+extern const struct dentry_operations daxfs_dentry_ops;
 
 /* file.c */
 extern const struct inode_operations daxfs_file_inode_ops;

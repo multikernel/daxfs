@@ -4,7 +4,7 @@ CC ?= gcc
 CFLAGS ?= -Wall -Wextra -O2 -g
 
 TESTS = test_mmap test_rename test_readdir test_large_dir test_short_write \
-	test_corrupt test_splice
+	test_corrupt test_splice test_revalidate
 
 all: $(TESTS)
 
@@ -27,6 +27,9 @@ test_corrupt: test_corrupt.c ../include/daxfs_format.h
 	$(CC) $(CFLAGS) -o $@ $<
 
 test_splice: test_splice.c
+	$(CC) $(CFLAGS) -o $@ $<
+
+test_revalidate: test_revalidate.c
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean:
