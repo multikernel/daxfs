@@ -200,7 +200,8 @@ extern int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
 extern void daxfs_mem_exit(struct daxfs_info *info);
 
 /* Pointer/offset conversion */
-extern void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset);
+extern void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset,
+			   size_t len);
 extern size_t daxfs_copy_to_iter(struct daxfs_info *info, void *src,
 				 size_t len, struct iov_iter *to);
 extern size_t daxfs_copy_from_iter(struct daxfs_info *info, void *dst,
@@ -299,6 +300,8 @@ extern bool daxfs_overlay_dir_has_entries(struct daxfs_info *info,
 					  u64 parent_ino);
 
 /* dir.c */
+extern struct daxfs_dirent *daxfs_get_base_dirents(struct daxfs_info *info,
+						   u64 dir_ino, u32 *count);
 extern bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
 				   const char *name, int namelen, u64 *ino_out);
 

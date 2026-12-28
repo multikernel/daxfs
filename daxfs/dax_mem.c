@@ -128,12 +128,14 @@ void daxfs_mem_exit(struct daxfs_info *info)
  * daxfs_mem_ptr - Convert offset to pointer
  * @info: filesystem info structure
  * @offset: byte offset from start of DAX region
+ * @len: number of bytes the caller accesses through the pointer
  *
- * Returns pointer to the specified offset, or NULL if out of bounds.
+ * Returns pointer to the specified offset, or NULL if any of the @len bytes
+ * is out of bounds.
  */
-void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset)
+void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset, size_t len)
 {
-	if (offset >= info->size)
+	if (!daxfs_valid_offset(info, offset, len))
 		return NULL;
 	return info->mem + offset;
 }

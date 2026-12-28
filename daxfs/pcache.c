@@ -543,7 +543,6 @@ static int pcache_register_export_dir(struct daxfs_info *info,
 {
 	struct daxfs_base_inode *dir_raw;
 	struct daxfs_dirent *dirents;
-	u64 base_offset = le64_to_cpu(info->super->base_offset);
 	u32 num_entries, i;
 
 	if (dir_ino < 1 || dir_ino > info->base_inode_count)
@@ -553,13 +552,7 @@ static int pcache_register_export_dir(struct daxfs_info *info,
 	if (!S_ISDIR(le32_to_cpu(dir_raw->mode)))
 		return 0;
 
-	if (le64_to_cpu(dir_raw->size) == 0)
-		return 0;
-
-	num_entries = le64_to_cpu(dir_raw->size) / DAXFS_DIRENT_SIZE;
-	dirents = daxfs_mem_ptr(info,
-				base_offset + le64_to_cpu(dir_raw->data_offset));
-
+	dirents = daxfs_get_base_dirents(info, dir_ino, &num_entries);
 	for (i = 0; i < num_entries; i++) {
 		struct daxfs_dirent *de = &dirents[i];
 		u32 child_ino = le32_to_cpu(de->ino);
@@ -702,7 +695,11 @@ int daxfs_pcache_init(struct daxfs_info *info, const char *backing_path)
 	pc->block_size = info->block_size;
 	pc->block_shift = ilog2(info->block_size);
 
-	hdr = daxfs_mem_ptr(info, pcache_offset);
+	hdr = daxfs_mem_ptr(info, pcache_offset, sizeof(*hdr));
+	if (!hdr) {
+		kfree(pc);
+		return -EINVAL;
+	}
 	if (le32_to_cpu(hdr->magic) != DAXFS_PCACHE_MAGIC) {
 		pr_err("daxfs: invalid pcache magic 0x%x\n",
 		       le32_to_cpu(hdr->magic));
@@ -722,9 +719,15 @@ int daxfs_pcache_init(struct daxfs_info *info, const char *backing_path)
 	pc->slot_count = le32_to_cpu(info->super->pcache_slot_count);
 	pc->hash_mask = pc->slot_count - 1;
 	pc->slots = daxfs_mem_ptr(info,
-		pcache_offset + le64_to_cpu(hdr->slot_meta_offset));
+		pcache_offset + le64_to_cpu(hdr->slot_meta_offset),
+		(u64)pc->slot_count * sizeof(*pc->slots));
 	pc->data = daxfs_mem_ptr(info,
-		pcache_offset + le64_to_cpu(hdr->slot_data_offset));
+		pcache_offset + le64_to_cpu(hdr->slot_data_offset),
+		(u64)pc->slot_count * info->block_size);
+	if (!pc->slots || !pc->data) {
+		kfree(pc);
+		return -EINVAL;
+	}
 
 	info->pcache = pc;
 
