@@ -1025,16 +1025,21 @@ test_mappings_base() {
         return
     fi
 
-    rm -f "$BACKING_FILE"
+    local out
 
+    rm -f "$BACKING_FILE"
     ensure_unmounted
     "$MKDAXFS" -d "$SPLIT_SOURCE" -H "$HEAP_DEV" -s 256M -O 128M -m "$MNT" \
         -o "$BACKING_FILE" \
         || { fail "Base mappings" "mkdaxfs failed"; return; }
-
-    local out
     out=$("$SCRIPT_DIR/test_mmap" "$MNT" largefile.bin 2>&1) \
         || { fail "Base mappings" "$(echo "$out" | grep FAIL)"; return; }
+
+    ensure_unmounted
+    "$MKDAXFS" -d "$SPLIT_SOURCE" -H "$HEAP_DEV" -s "$IMAGE_SIZE" -m "$MNT" \
+        || { fail "Base mappings" "mkdaxfs of a static image failed"; return; }
+    out=$("$SCRIPT_DIR/test_mmap" "$MNT" largefile.bin 2>&1) \
+        || { fail "Base mappings" "static: $out"; return; }
 
     pass "Memory mappings of base image data"
 }

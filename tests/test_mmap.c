@@ -13,9 +13,10 @@
  *
  * Usage: ./test_mmap <mountpoint> [base-file]
  *
- * base-file names a file of at least one page in the base image of an
- * image with an overlay; the tests of base image data need it. They
- * overwrite its first byte.
+ * base-file names a file of at least one page in the base image; the tests
+ * of base image data need it. On a writable image they overwrite its first
+ * byte. On a read-only one, only the test of page cache sharing runs, as
+ * images with a shared page cache, which are writable, do not share pages.
  */
 
 #define _GNU_SOURCE
@@ -27,6 +28,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <errno.h>
 
@@ -1082,6 +1084,29 @@ out:
 	cleanup_file(TEST_FILE);
 }
 
+static void run_writable_tests(void)
+{
+	test_basic_mmap_write_read();
+	test_mmap_write_read_syscall();
+	test_write_syscall_mmap_read();
+	test_multiple_mappings();
+	test_mmap_offset();
+	test_fork_shared_mapping();
+	test_map_private();
+	test_large_mmap();
+	test_mmap_readonly();
+	test_mmap_persistence();
+	test_map_private_sees_write(NULL);
+	test_shared_write_after_read(0);
+	test_shared_write_after_read(1);
+	test_shared_sees_shared_write(NULL);
+	test_shared_write_races_read();
+	if (base_file) {
+		test_map_private_sees_write(base_file);
+		test_shared_sees_shared_write(base_file);
+	}
+}
+
 int main(int argc, char *argv[])
 {
 	if (argc != 2 && argc != 3) {
@@ -1102,25 +1127,20 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
-	test_basic_mmap_write_read();
-	test_mmap_write_read_syscall();
-	test_write_syscall_mmap_read();
-	test_multiple_mappings();
-	test_mmap_offset();
-	test_fork_shared_mapping();
-	test_map_private();
-	test_large_mmap();
-	test_mmap_readonly();
-	test_mmap_persistence();
-	test_map_private_sees_write(NULL);
-	test_shared_write_after_read(0);
-	test_shared_write_after_read(1);
-	test_shared_sees_shared_write(NULL);
-	test_shared_write_races_read();
-	if (base_file) {
+	struct statvfs vfs;
+	if (statvfs(mountpoint, &vfs) < 0) {
+		perror("statvfs");
+		return 1;
+	}
+
+	if (vfs.f_flag & ST_RDONLY) {
+		if (!base_file) {
+			fprintf(stderr, "Error: a read-only image needs a base-file\n");
+			return 1;
+		}
 		test_map_private_page_cache();
-		test_map_private_sees_write(base_file);
-		test_shared_sees_shared_write(base_file);
+	} else {
+		run_writable_tests();
 	}
 
 	printf("\n========================================\n");
