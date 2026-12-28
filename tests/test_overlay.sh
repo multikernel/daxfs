@@ -1222,6 +1222,23 @@ test_split_only_empty_files() {
     pass "Split image with only empty files"
 }
 
+test_corrupt_directory() {
+    run_test "Corrupt base directories are not read out of bounds"
+
+    if [ ! -x "$SCRIPT_DIR/test_corrupt" ]; then
+        skip "test_corrupt not built"
+        return
+    fi
+
+    ensure_unmounted
+
+    local out
+    out=$("$SCRIPT_DIR/test_corrupt" "$HEAP_DEV" "$MNT" "$SOURCE_DIR" 2>&1) \
+        || { fail "Corrupt directories" "$out"; return; }
+
+    pass "Corrupt base directories are not read out of bounds"
+}
+
 # Use up the overlay pool, down to the last directory entry
 fill_pool() {
     local i=0
@@ -1469,6 +1486,7 @@ main() {
     test_mappings
     test_mappings_base
     test_split_only_empty_files
+    test_corrupt_directory
     test_rename_no_space
 
     # Inspect tests
