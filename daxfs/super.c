@@ -175,16 +175,21 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto err_unmap;
 	}
 
+	info->super = daxfs_mem_ptr(info, 0, sizeof(*info->super));
+	if (!info->super) {
+		pr_err("daxfs: region of %zu bytes is too small\n", info->size);
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+
 	/* Validate magic */
-	magic = le32_to_cpu(*((__le32 *)daxfs_mem_ptr(info, 0)));
+	magic = le32_to_cpu(info->super->magic);
 	if (magic != DAXFS_SUPER_MAGIC) {
 		pr_err("daxfs: invalid magic 0x%x (expected 0x%x)\n",
 		       magic, DAXFS_SUPER_MAGIC);
 		ret = -EINVAL;
 		goto err_unmap;
 	}
-
-	info->super = daxfs_mem_ptr(info, 0);
 
 	/* Validate version */
 	if (le32_to_cpu(info->super->version) != DAXFS_VERSION) {
@@ -226,11 +231,16 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		u64 base_off = le64_to_cpu(info->super->base_offset);
 		struct daxfs_super *s = info->super;
 
+		info->base_inode_count = le32_to_cpu(s->inode_count);
 		info->base_inodes = daxfs_mem_ptr(info,
-			base_off + le64_to_cpu(s->inode_offset));
+			base_off + le64_to_cpu(s->inode_offset),
+			(u64)info->base_inode_count * DAXFS_INODE_SIZE);
+		if (!info->base_inodes) {
+			ret = -EINVAL;
+			goto err_unmap;
+		}
 		info->base_data_offset = base_off +
 			le64_to_cpu(s->data_offset);
-		info->base_inode_count = le32_to_cpu(s->inode_count);
 
 		/* Walk every base inode (if requested) */
 		if (ctx->validate) {

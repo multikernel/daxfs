@@ -150,13 +150,8 @@ found:
 			 * Validate: symlink target must fit within the
 			 * mapped region (size+1 for null terminator).
 			 */
-			if (!daxfs_valid_offset(info, symlink_offset,
-						size + 1)) {
-				iget_failed(inode);
-				return ERR_PTR(-EIO);
-			}
-			target = daxfs_mem_ptr(info, symlink_offset);
-			if (target[size] != '\0') {
+			target = daxfs_mem_ptr(info, symlink_offset, size + 1);
+			if (!target || target[size] != '\0') {
 				iget_failed(inode);
 				return ERR_PTR(-EIO);
 			}

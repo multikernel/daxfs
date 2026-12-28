@@ -1065,7 +1065,7 @@ int daxfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 		u64 ovl_offset = le64_to_cpu(info->super->overlay_offset);
 		u64 ovl_size = le64_to_cpu(info->super->overlay_size);
 
-		daxfs_mem_sync(info, daxfs_mem_ptr(info, ovl_offset),
+		daxfs_mem_sync(info, daxfs_mem_ptr(info, ovl_offset, ovl_size),
 			       ovl_size);
 	}
 	return 0;

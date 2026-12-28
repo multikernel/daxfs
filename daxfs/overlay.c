@@ -408,7 +408,11 @@ int daxfs_overlay_init(struct daxfs_info *info)
 	if (!ovl)
 		return -ENOMEM;
 
-	hdr = daxfs_mem_ptr(info, ovl_offset);
+	hdr = daxfs_mem_ptr(info, ovl_offset, sizeof(*hdr));
+	if (!hdr) {
+		kfree(ovl);
+		return -EINVAL;
+	}
 	if (le32_to_cpu(hdr->magic) != DAXFS_OVERLAY_MAGIC) {
 		pr_err("daxfs: invalid overlay magic 0x%x\n",
 		       le32_to_cpu(hdr->magic));
@@ -427,9 +431,15 @@ int daxfs_overlay_init(struct daxfs_info *info)
 	ovl->bucket_count = le32_to_cpu(info->super->overlay_bucket_count);
 	ovl->bucket_mask = ovl->bucket_count - 1;
 	ovl->buckets = daxfs_mem_ptr(info,
-		ovl_offset + le64_to_cpu(hdr->bucket_offset));
+		ovl_offset + le64_to_cpu(hdr->bucket_offset),
+		(u64)ovl->bucket_count * sizeof(*ovl->buckets));
 	ovl->pool = daxfs_mem_ptr(info,
-		ovl_offset + le64_to_cpu(hdr->pool_offset));
+		ovl_offset + le64_to_cpu(hdr->pool_offset),
+		le64_to_cpu(hdr->pool_size));
+	if (!ovl->buckets || !ovl->pool) {
+		kfree(ovl);
+		return -EINVAL;
+	}
 
 	info->overlay = ovl;
 

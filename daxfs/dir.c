@@ -11,10 +11,11 @@
 /*
  * Get directory entries from base image (flat dirent array)
  */
-static struct daxfs_dirent *daxfs_get_base_dirents(struct daxfs_info *info,
-						   u64 dir_ino, u32 *count)
+struct daxfs_dirent *daxfs_get_base_dirents(struct daxfs_info *info,
+					    u64 dir_ino, u32 *count)
 {
 	struct daxfs_base_inode *dir_raw;
+	struct daxfs_dirent *dirents;
 	u64 base_offset;
 	u64 data_offset;
 	u64 size;
@@ -36,14 +37,9 @@ static struct daxfs_dirent *daxfs_get_base_dirents(struct daxfs_info *info,
 	/* data_offset is relative to base image start */
 	base_offset = le64_to_cpu(info->super->base_offset);
 
-	/* Validate dirent array fits in mapped region */
-	if (!daxfs_valid_offset(info, base_offset + data_offset, size)) {
-		*count = 0;
-		return NULL;
-	}
-
-	*count = size / DAXFS_DIRENT_SIZE;
-	return daxfs_mem_ptr(info, base_offset + data_offset);
+	dirents = daxfs_mem_ptr(info, base_offset + data_offset, size);
+	*count = dirents ? size / DAXFS_DIRENT_SIZE : 0;
+	return dirents;
 }
 
 /*

@@ -155,7 +155,11 @@ int daxfs_validate_base_image(struct daxfs_info *info)
 				return -EINVAL;
 			}
 
-			dirents = daxfs_mem_ptr(info, dirent_offset);
+			dirents = daxfs_mem_ptr(info, dirent_offset, file_size);
+			if (!dirents) {
+				pr_err("daxfs: dir inode %u exceeds image bounds\n", i + 1);
+				return -EINVAL;
+			}
 
 			for (j = 0; j < num_entries; j++) {
 				struct daxfs_dirent *de = &dirents[j];
@@ -244,7 +248,8 @@ static int daxfs_validate_overlay(struct daxfs_info *info)
 	if (!offset)
 		return 0;
 
-	if (!daxfs_valid_offset(info, offset, size)) {
+	hdr = daxfs_mem_ptr(info, offset, size);
+	if (!hdr) {
 		pr_err("daxfs: overlay region exceeds image bounds\n");
 		return -EINVAL;
 	}
@@ -263,7 +268,6 @@ static int daxfs_validate_overlay(struct daxfs_info *info)
 		return -EINVAL;
 	}
 
-	hdr = daxfs_mem_ptr(info, offset);
 	bucket_off = le64_to_cpu(hdr->bucket_offset);
 	pool_off = le64_to_cpu(hdr->pool_offset);
 	pool_len = le64_to_cpu(hdr->pool_size);
@@ -290,7 +294,8 @@ static int daxfs_validate_pcache(struct daxfs_info *info)
 	if (!offset)
 		return 0;
 
-	if (!daxfs_valid_offset(info, offset, size)) {
+	hdr = daxfs_mem_ptr(info, offset, size);
+	if (!hdr) {
 		pr_err("daxfs: pcache region exceeds image bounds\n");
 		return -EINVAL;
 	}
@@ -317,7 +322,6 @@ static int daxfs_validate_pcache(struct daxfs_info *info)
 		return -EINVAL;
 	}
 
-	hdr = daxfs_mem_ptr(info, offset);
 	meta_off = le64_to_cpu(hdr->slot_meta_offset);
 	data_off = le64_to_cpu(hdr->slot_data_offset);
 
