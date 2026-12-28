@@ -6,6 +6,7 @@
  */
 
 #include <linux/fs.h>
+#include <linux/namei.h>
 #include "daxfs.h"
 
 /*
@@ -68,6 +69,82 @@ bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
 }
 
 /*
+ * Per-dentry local-mutation sequence stored in dentry->d_fsdata (initialized
+ * to NULL/0 by __d_alloc()). An odd value means a local directory operation
+ * (create, mkdir, symlink, link, or rename) is between updating the overlay
+ * and finishing the dcache update (d_instantiate() / d_move()) on @dentry.
+ * Parent i_rwsem (and lock_rename() for rename) serializes writers on any
+ * given dentry, while daxfs_d_revalidate_common() reads locklessly.
+ */
+static inline unsigned long daxfs_dentry_seq_read(const struct dentry *dentry)
+{
+	unsigned long seq = (unsigned long)READ_ONCE(dentry->d_fsdata);
+
+	/*
+	 * Order sampling the sequence before reading dentry/overlay state.
+	 * Pairs with smp_wmb() in daxfs_dentry_update_end().
+	 */
+	smp_rmb();
+	return seq;
+}
+
+static inline bool daxfs_dentry_seq_changed(const struct dentry *dentry,
+					    unsigned long seq)
+{
+	/*
+	 * Order reading dentry/overlay state before re-sampling the sequence.
+	 * Pairs with smp_wmb() in daxfs_dentry_update_begin().
+	 */
+	smp_rmb();
+	return (unsigned long)READ_ONCE(dentry->d_fsdata) != seq;
+}
+
+static inline void daxfs_dentry_update_begin(struct dentry *dentry)
+{
+	unsigned long seq = (unsigned long)READ_ONCE(dentry->d_fsdata);
+
+	WRITE_ONCE(dentry->d_fsdata, (void *)(seq + 1));
+	/*
+	 * Order marking @dentry odd before mutating the overlay so a
+	 * concurrent daxfs_d_revalidate_common() observes the local update
+	 * before the overlay change. Pairs with smp_rmb() in
+	 * daxfs_dentry_seq_changed().
+	 */
+	smp_wmb();
+}
+
+static inline void daxfs_dentry_update_end(struct dentry *dentry)
+{
+	unsigned long seq = (unsigned long)READ_ONCE(dentry->d_fsdata);
+
+	/*
+	 * Order the dcache update (d_instantiate() / d_move()) before clearing
+	 * the odd mark so a reader observing the new even sequence also sees
+	 * the updated dentry state. Pairs with smp_rmb() in
+	 * daxfs_dentry_seq_read().
+	 */
+	smp_wmb();
+	WRITE_ONCE(dentry->d_fsdata, (void *)(seq + 1));
+}
+
+/*
+ * Check whether an overlay dirent is live and load its target inode number.
+ * Pairs with daxfs_publish_fence() in dirent_set_live().
+ */
+static bool daxfs_dirent_is_live(struct daxfs_info *info,
+				 struct daxfs_ovl_dirent_entry *de,
+				 u64 *ino_out)
+{
+	if (le32_to_cpu(READ_ONCE(de->flags)) & DAXFS_OVL_DIRENT_TOMBSTONE)
+		return false;
+
+	daxfs_observe_fence(info->mem_model);
+	if (ino_out)
+		*ino_out = daxfs_load_once64(info->mem_model, &de->child_ino);
+	return true;
+}
+
+/*
  * Unified lookup: overlay first, then base image.
  * If the overlay has a tombstone for this name, it's deleted.
  */
@@ -89,9 +166,8 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
 						 dentry->d_name.name,
 						 dentry->d_name.len);
 		if (de) {
-			if (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE)
+			if (!daxfs_dirent_is_live(info, de, &ino))
 				return d_splice_alias(NULL, dentry);
-			ino = le64_to_cpu(de->child_ino);
 			inode = daxfs_iget(dir->i_sb, ino);
 			if (IS_ERR(inode))
 				return ERR_CAST(inode);
@@ -150,21 +226,30 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	if (ret)
 		return ret;
 
-	/* Create dirent in overlay */
-	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino, mode,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
-	if (ret)
-		return ret;
-
-	/* Create VFS inode */
+	/* Create VFS inode before publishing the dirent so the mark stays brief */
 	inode = daxfs_iget(dir->i_sb, new_ino);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
-	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
+	/*
+	 * Mark @dentry around overlay dirent publication and d_instantiate()
+	 * so concurrent daxfs_d_revalidate() sees a local update in progress
+	 * on this dentry instead of invalidating it before instantiation.
+	 */
+	daxfs_dentry_update_begin(dentry);
+	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino, mode,
+					  dentry->d_name.name,
+					  dentry->d_name.len);
+	if (!ret)
+		d_instantiate(dentry, inode);
+	daxfs_dentry_update_end(dentry);
+	if (ret) {
+		clear_nlink(inode);
+		iput(inode);
+		return ret;
+	}
 
-	d_instantiate(dentry, inode);
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 	return 0;
 }
 
@@ -201,21 +286,26 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	if (ret)
 		return ret;
 
-	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino,
-					  mode | S_IFDIR,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
-	if (ret)
-		return ret;
-
 	inode = daxfs_iget(dir->i_sb, new_ino);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
+	daxfs_dentry_update_begin(dentry);
+	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino,
+					  mode | S_IFDIR,
+					  dentry->d_name.name,
+					  dentry->d_name.len);
+	if (!ret)
+		d_instantiate(dentry, inode);
+	daxfs_dentry_update_end(dentry);
+	if (ret) {
+		clear_nlink(inode);
+		iput(inode);
+		return ret;
+	}
+
 	inc_nlink(dir);
 	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
-
-	d_instantiate(dentry, inode);
 	return 0;
 }
 
@@ -379,20 +469,25 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 			return -ENOSPC;
 	}
 
-	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino,
-					  S_IFLNK | 0777,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
-	if (ret)
-		return ret;
-
 	inode = daxfs_iget(dir->i_sb, new_ino);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
-	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
+	daxfs_dentry_update_begin(dentry);
+	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino,
+					  S_IFLNK | 0777,
+					  dentry->d_name.name,
+					  dentry->d_name.len);
+	if (!ret)
+		d_instantiate(dentry, inode);
+	daxfs_dentry_update_end(dentry);
+	if (ret) {
+		clear_nlink(inode);
+		iput(inode);
+		return ret;
+	}
 
-	d_instantiate(dentry, inode);
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 	return 0;
 }
 
@@ -434,10 +529,17 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
 	smp_wmb();
 
 	/* New name -> same inode number. */
+	daxfs_dentry_update_begin(dentry);
 	ret = daxfs_overlay_create_dirent(info, dir->i_ino, inode->i_ino,
 					  inode->i_mode,
 					  dentry->d_name.name,
 					  dentry->d_name.len);
+	if (!ret) {
+		inc_nlink(inode);
+		ihold(inode);
+		d_instantiate(dentry, inode);
+	}
+	daxfs_dentry_update_end(dentry);
 	if (ret) {
 		/* Roll back the link-count bump on failure. */
 		WRITE_ONCE(existing->nlink, cpu_to_le32(new_nlink - 1));
@@ -445,12 +547,8 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
 		return ret;
 	}
 
-	inc_nlink(inode);
 	daxfs_touch(inode, ATTR_CTIME);
 	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
-
-	ihold(inode);
-	d_instantiate(dentry, inode);
 	return 0;
 }
 
@@ -488,13 +586,16 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	    !daxfs_dir_is_empty(info, target))
 		return -ENOTEMPTY;
 
+	daxfs_dentry_update_begin(old_dentry);
+	daxfs_dentry_update_begin(new_dentry);
+
 	/* Step 1: Set new dirent (file becomes visible in new location) */
 	ret = daxfs_overlay_create_dirent(info, new_dir->i_ino, inode->i_ino,
 					  inode->i_mode,
 					  new_dentry->d_name.name,
 					  new_dentry->d_name.len);
 	if (ret)
-		return ret;
+		goto out_update;
 
 	/* Step 2: Remove old dirent (file disappears from old location) */
 	ret = daxfs_overlay_delete_dirent(info, old_dir->i_ino,
@@ -512,8 +613,22 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 			daxfs_overlay_delete_dirent(info, new_dir->i_ino,
 						    new_dentry->d_name.name,
 						    new_dentry->d_name.len);
-		return ret;
+		goto out_update;
 	}
+
+	/*
+	 * Move dentries before clearing the local-update marks
+	 * (FS_RENAME_DOES_D_MOVE) so a concurrent daxfs_d_revalidate()
+	 * cannot observe the tombstone while old_dentry is still hashed
+	 * at the old name and detach its submounts.
+	 */
+	d_move(old_dentry, new_dentry);
+
+out_update:
+	daxfs_dentry_update_end(new_dentry);
+	daxfs_dentry_update_end(old_dentry);
+	if (ret)
+		return ret;
 
 	if (target)
 		daxfs_drop_link(target);
@@ -608,4 +723,127 @@ const struct file_operations daxfs_dir_ops = {
 	.llseek		= generic_file_llseek,
 	.fsync		= daxfs_fsync,
 	.unlocked_ioctl	= daxfs_ioctl,
+};
+
+static int daxfs_d_revalidate_common(struct inode *dir,
+				     const struct qstr *name,
+				     struct dentry *dentry,
+				     unsigned int flags)
+{
+	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
+	struct daxfs_ovl_dirent_entry *de;
+	struct inode *inode;
+	unsigned long seq;
+	bool live;
+	u64 ino = 0;
+
+	if (READ_ONCE(dentry->d_parent) == dentry || !info->overlay)
+		return 1;
+
+retry:
+	/*
+	 * Pair with daxfs_dentry_update_{begin,end}() around local overlay +
+	 * dcache updates on @dentry. Never spin because writers hold i_rwsem
+	 * and may be preempted; trust the dcache only while a local change on
+	 * this dentry is in progress.
+	 */
+	seq = daxfs_dentry_seq_read(dentry);
+	if (unlikely(seq & 1))
+		return 1;
+
+	if (flags & LOOKUP_RCU) {
+		inode = d_inode_rcu(dentry);
+	} else {
+		spin_lock(&dentry->d_lock);
+		if (d_unhashed(dentry)) {
+			spin_unlock(&dentry->d_lock);
+			return 0;
+		}
+		/*
+		 * A local rename may have completed d_move() after
+		 * __d_lookup() found this dentry under (dir, name). Never
+		 * return 0 for a moved dentry: d_invalidate() would drop it
+		 * at its new name and detach any submounts under it.
+		 */
+		if (d_inode(dentry->d_parent) != dir ||
+		    dentry->d_name.len != name->len ||
+		    memcmp(dentry->d_name.name, name->name, name->len) != 0) {
+			spin_unlock(&dentry->d_lock);
+			return 1;
+		}
+		inode = d_inode(dentry);
+		spin_unlock(&dentry->d_lock);
+	}
+
+	if (name->len > DAXFS_NAME_MAX) {
+		if (!inode)
+			return 1;
+		if (flags & LOOKUP_RCU)
+			return -ECHILD;
+		if (unlikely(daxfs_dentry_seq_changed(dentry, seq)))
+			goto retry;
+		return 0;
+	}
+
+	/*
+	 * Only check the overlay. The base image is immutable and overlay
+	 * dirents are never removed (deletes turn into tombstones), so an
+	 * absent overlay dirent means the cached entry cannot be stale.
+	 */
+	de = daxfs_overlay_lookup_dirent(info, dir->i_ino, name->name,
+					 name->len);
+	if (!de)
+		return 1;
+
+	live = daxfs_dirent_is_live(info, de, &ino);
+
+	if (!inode) {
+		if (!live)
+			return 1;
+	} else if (live && inode->i_ino == ino) {
+		return 1;
+	}
+
+	if (flags & LOOKUP_RCU)
+		return -ECHILD;
+
+	/*
+	 * A local change on @dentry overlapped this check; recheck before
+	 * returning 0 so we neither invalidate a dentry mid-update nor hide
+	 * a remote change that followed.
+	 */
+	if (unlikely(daxfs_dentry_seq_changed(dentry, seq)))
+		goto retry;
+
+	return 0;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+static int daxfs_d_revalidate(struct inode *dir, const struct qstr *name,
+			      struct dentry *dentry, unsigned int flags)
+{
+	return daxfs_d_revalidate_common(dir, name, dentry, flags);
+}
+#else
+static int daxfs_d_revalidate(struct dentry *dentry, unsigned int flags)
+{
+	struct name_snapshot n;
+	struct dentry *parent;
+	int ret;
+
+	if (flags & LOOKUP_RCU)
+		return -ECHILD;
+
+	parent = dget_parent(dentry);
+	take_dentry_name_snapshot(&n, dentry);
+	ret = daxfs_d_revalidate_common(d_inode(parent), &n.name, dentry,
+					flags);
+	release_dentry_name_snapshot(&n);
+	dput(parent);
+	return ret;
+}
+#endif
+
+const struct dentry_operations daxfs_dentry_ops = {
+	.d_revalidate	= daxfs_d_revalidate,
 };

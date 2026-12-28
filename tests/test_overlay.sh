@@ -308,6 +308,7 @@ setup_split() {
 
     echo "Hello from split base" > "$SPLIT_SOURCE/hello.txt"
     echo "Original split content" > "$SPLIT_SOURCE/modify_me.txt"
+    echo "Base file for peer revalidation" > "$SPLIT_SOURCE/rv_base.txt"
     mkdir -p "$SPLIT_SOURCE/subdir"
     echo "Nested split file" > "$SPLIT_SOURCE/subdir/nested.txt"
     mkdir -p "$SPLIT_SOURCE/scan"
@@ -745,6 +746,21 @@ test_overlay_splice() {
     pass "Splice and sendfile writes"
 }
 
+test_overlay_peer_lookups() {
+    run_test "Peer mount revalidates cached lookups"
+
+    if [ ! -x "$SCRIPT_DIR/test_revalidate" ]; then
+        skip "test_revalidate not built"
+        return
+    fi
+
+    local out
+    out=$("$SCRIPT_DIR/test_revalidate" peer "$MNT" rv_base.txt 2>&1) \
+        || { fail "Peer lookups" "$out"; return; }
+
+    pass "Peer mount revalidates cached lookups"
+}
+
 test_overlay_extend_base_read() {
     run_test "read() returns zeros past extended base data"
 
@@ -1129,6 +1145,30 @@ test_empty_rename_atomic() {
     pass "Replacing a file never leaves its name missing"
 }
 
+test_empty_revalidate_races() {
+    run_test "Concurrent stat does not race local rename or create"
+
+    if [ ! -x "$SCRIPT_DIR/test_revalidate" ]; then
+        skip "test_revalidate not built"
+        return
+    fi
+
+    local out
+    out=$("$SCRIPT_DIR/test_revalidate" rename-mount "$MNT" 2>&1) \
+        || { fail "Revalidate races" "rename-mount: $out"; return; }
+    log_verbose "  rename-mount: $out"
+
+    out=$("$SCRIPT_DIR/test_revalidate" create-race "$MNT" 2>&1) \
+        || { fail "Revalidate races" "create-race: $out"; return; }
+    log_verbose "  create-race: $out"
+
+    out=$("$SCRIPT_DIR/test_revalidate" sibling-race "$MNT" 2>&1) \
+        || { fail "Revalidate races" "sibling-race: $out"; return; }
+    log_verbose "  sibling-race: $out"
+
+    pass "Concurrent stat does not race local rename or create"
+}
+
 test_empty_readdir_changes() {
     mkdir "$MNT/scan"
     check_scan "Scan of an overlay directory while it changes" "$MNT/scan"
@@ -1509,6 +1549,7 @@ main() {
     test_overlay_sparse_read
     test_overlay_short_write
     test_overlay_splice
+    test_overlay_peer_lookups
     test_overlay_extend_base_read
     test_overlay_truncate_zeroes
     test_overlay_truncate_base
@@ -1524,6 +1565,7 @@ main() {
     test_empty_readdir
     test_empty_parallel_create
     test_empty_rename_atomic
+    test_empty_revalidate_races
     test_empty_readdir_changes
     test_readdir_large_base
     test_readdir_no_space

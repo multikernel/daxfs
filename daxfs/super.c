@@ -294,6 +294,8 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Read-only unless overlay is present */
 	if (!info->overlay)
 		sb->s_flags |= SB_RDONLY;
+	else
+		set_default_d_op(sb, &daxfs_dentry_ops);
 
 	/* Get root inode */
 	root_inode = daxfs_iget(sb, DAXFS_ROOT_INO);
@@ -460,6 +462,7 @@ static struct file_system_type daxfs_fs_type = {
 	.init_fs_context	= daxfs_init_fs_context,
 	.parameters		= daxfs_fs_parameters,
 	.kill_sb		= daxfs_kill_sb,
+	.fs_flags		= FS_RENAME_DOES_D_MOVE,
 };
 
 static int __init daxfs_init(void)
