@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-2.0
+
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  vm:
+    name: VM (${{ matrix.flavour }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [generic, generic-hwe-24.04]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the kernel and VM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            linux-image-${{ matrix.flavour }} linux-headers-${{ matrix.flavour }} \
+            qemu-system-x86 virtme-ng virtiofsd busybox-static zstd
+
+      - name: Find the installed kernel
+        run: |
+          image=$(apt-cache depends linux-image-${{ matrix.flavour }} |
+            grep -oE 'linux-image-[0-9].*-generic$')
+          echo "KVER=${image#linux-image-}" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          make KDIR="/lib/modules/$KVER/build"
+          make tests
+
+      - name: Allow access to KVM and the kernel image
+        run: |
+          sudo chmod 666 /dev/kvm
+          sudo chmod 644 "/boot/vmlinuz-$KVER"
+
+      - name: Run the tests in a VM
+        timeout-minutes: 15
+        run: |
+          vng --run "/boot/vmlinuz-$KVER" --disable-microvm --cpus 4 --memory 4G \
+            -- .github/scripts/vm-tests.sh < /dev/null 2>&1 | tee vm.log
+          grep -q VM-TESTS-PASSED vm.log
