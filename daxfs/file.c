@@ -412,6 +412,7 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 	size_t len;
 	size_t total = 0;
 	ssize_t ret;
+	ssize_t err = 0;
 
 	if (!info->overlay)
 		return -EROFS;
@@ -458,8 +459,10 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 			/* Allocate new overlay page (pool only, not published) */
 			page = daxfs_overlay_alloc_page(info, inode->i_ino,
 							pgoff, &pool_off);
-			if (!page)
-				return total ? total : -ENOSPC;
+			if (!page) {
+				err = -ENOSPC;
+				break;
+			}
 
 			/*
 			 * Fill new overlay page before publishing.
@@ -483,9 +486,10 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 					inode,
 					(loff_t)pgoff << PAGE_SHIFT,
 					PAGE_SIZE, &base_len, &pcslot);
-				if (IS_ERR(base_data))
-					return total ? total :
-						PTR_ERR(base_data);
+				if (IS_ERR(base_data)) {
+					err = PTR_ERR(base_data);
+					break;
+				}
 				if (base_data && base_len > 0)
 					memcpy(page, base_data,
 					       min(base_len, (size_t)PAGE_SIZE));
@@ -506,8 +510,10 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 				iov_iter_revert(from, copied);
 				copied = 0;
 			}
-			if (!page)
-				return total ? total : -ENOSPC;
+			if (!page) {
+				err = -ENOSPC;
+				break;
+			}
 
 			xa_store(&DAXFS_I(inode)->ovl_pages, pgoff, page,
 				 GFP_KERNEL);
@@ -517,13 +523,20 @@ static ssize_t daxfs_do_write(struct kiocb *iocb, struct iov_iter *from)
 			copied = daxfs_copy_from_iter(info, page + intra,
 						      chunk, from);
 		daxfs_drop_copies(inode, pos, chunk);
-		if (copied != chunk)
-			return total ? total : -EFAULT;
+		if (copied != chunk) {
+			pos += copied;
+			total += copied;
+			err = -EFAULT;
+			break;
+		}
 
 		pos += chunk;
 		len -= chunk;
 		total += chunk;
 	}
+
+	if (!total)
+		return err;
 
 	/* Update inode size if extending */
 	if (pos > inode->i_size) {
@@ -1083,6 +1096,7 @@ const struct file_operations daxfs_file_ops = {
 	.read_iter	= daxfs_read_iter,
 	.write_iter	= daxfs_write_iter,
 	.splice_read	= copy_splice_read,
+	.splice_write	= iter_file_splice_write,
 	.mmap		= daxfs_file_mmap,
 	.fsync		= daxfs_fsync,
 	.unlocked_ioctl	= daxfs_ioctl,
