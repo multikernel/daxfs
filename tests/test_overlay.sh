@@ -730,6 +730,21 @@ test_overlay_short_write() {
     pass "Failed write leaves the rest of the page alone"
 }
 
+test_overlay_splice() {
+    run_test "Splice and sendfile writes"
+
+    if [ ! -x "$SCRIPT_DIR/test_splice" ]; then
+        skip "test_splice not built"
+        return
+    fi
+
+    local out
+    out=$("$SCRIPT_DIR/test_splice" splice "$MNT" 2>&1) \
+        || { fail "Splice write" "$out"; return; }
+
+    pass "Splice and sendfile writes"
+}
+
 test_overlay_extend_base_read() {
     run_test "read() returns zeros past extended base data"
 
@@ -1279,6 +1294,35 @@ test_rename_no_space() {
     pass "Failed rename leaves both files alone"
 }
 
+test_write_no_space() {
+    run_test "Write and splice running out of space keep partial data"
+
+    if [ ! -x "$SCRIPT_DIR/test_splice" ]; then
+        skip "test_splice not built"
+        return
+    fi
+
+    local mode n after
+    for mode in enospc-write enospc-splice; do
+        ensure_unmounted
+        "$MKDAXFS" --empty -H "$HEAP_DEV" -s 16M -O 1M -m "$MNT" \
+            || { fail "Write without space" "mkdaxfs failed ($mode)"; return; }
+
+        n=$("$SCRIPT_DIR/test_splice" "$mode" "$MNT/full.bin" 2>&1) \
+            || { fail "Write without space" "$mode: $n"; return; }
+
+        drop_inodes
+        after=$(stat -c %s "$MNT/full.bin")
+        if [ "$after" != "$n" ]; then
+            fail "Write without space" \
+                 "$mode: size after drop_caches is $after, expected $n"
+            return
+        fi
+    done
+
+    pass "Write and splice running out of space keep partial data"
+}
+
 #
 # Inspect tests
 #
@@ -1464,6 +1508,7 @@ main() {
     test_overlay_truncate
     test_overlay_sparse_read
     test_overlay_short_write
+    test_overlay_splice
     test_overlay_extend_base_read
     test_overlay_truncate_zeroes
     test_overlay_truncate_base
@@ -1488,6 +1533,7 @@ main() {
     test_split_only_empty_files
     test_corrupt_directory
     test_rename_no_space
+    test_write_no_space
 
     # Inspect tests
     setup_inspect
