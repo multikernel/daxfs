@@ -85,6 +85,9 @@ mkdaxfs -d /path/to/rootfs -H /dev/dma_heap/mk -m /mnt -o /data/rootfs.img
 # Empty mode: writable filesystem with no base image
 mkdaxfs --empty -H /dev/dma_heap/mk -m /mnt -s 256M
 
+# Writable image with embedded file data, no backing file needed
+mkdaxfs -d /path/to/rootfs -H /dev/dma_heap/system -m /mnt -O 128M
+
 # Custom overlay sizing
 mkdaxfs -d /path/to/rootfs -o image.daxfs -O 128M -B 131072
 
@@ -140,6 +143,7 @@ daxfs-inspect status -p 0x100000000 -s 256M
 | Mode | Layout | Description |
 |------|--------|-------------|
 | **Static** | `[Super][Base Image]` | Read-only, base image embedded in DAX |
+| **Static with overlay** | `[Super][Base Image][Overlay]` | Writable (`-O`), base image embedded in DAX |
 | **Split** | `[Super][Base Image][Overlay][PCache]` | Writable, metadata+overlay in DAX, file data in backing file |
 | **Empty** | `[Super][Overlay][PCache]` | Writable, no base image, all content via overlay |
 

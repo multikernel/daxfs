@@ -11,15 +11,16 @@
  * - MAP_PRIVATE page cache sharing and coherency with write()
  * - MAP_SHARED writes to a page first faulted in by a read
  *
- * Usage: ./test_mmap <mountpoint> [base-file]
+ * Usage: ./test_mmap <mountpoint> [base-file [pcache]]
  *
- * base-file names a file of at least one page in the base image; the tests
- * of base image data need it. On a writable image they overwrite its first
- * byte. On a read-only one, only the test of page cache sharing runs, as
- * images with a shared page cache, which are writable, do not share pages.
+ * base-file names a file of at least one page in the base image of an
+ * image with an overlay; the tests of base image data need it. They
+ * overwrite its first byte. Say pcache if the image has a shared page cache:
+ * private mappings do not share pages then, so that test is left out.
  */
 
 #define _GNU_SOURCE
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,6 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <errno.h>
 
@@ -1084,8 +1084,29 @@ out:
 	cleanup_file(TEST_FILE);
 }
 
-static void run_writable_tests(void)
+int main(int argc, char *argv[])
 {
+	bool pcache = argc == 4 && !strcmp(argv[3], "pcache");
+
+	if (argc < 2 || argc > 4 || (argc == 4 && !pcache)) {
+		fprintf(stderr, "Usage: %s <mountpoint> [base-file [pcache]]\n",
+			argv[0]);
+		return 1;
+	}
+	mountpoint = argv[1];
+	base_file = argc >= 3 ? argv[2] : NULL;
+	PAGE_SIZE = sysconf(_SC_PAGESIZE);
+
+	printf("DAXFS mmap test suite\n");
+	printf("Mountpoint: %s\n\n", mountpoint);
+
+	/* Verify mountpoint exists */
+	struct stat st;
+	if (stat(mountpoint, &st) < 0 || !S_ISDIR(st.st_mode)) {
+		fprintf(stderr, "Error: %s is not a valid directory\n", mountpoint);
+		return 1;
+	}
+
 	test_basic_mmap_write_read();
 	test_mmap_write_read_syscall();
 	test_write_syscall_mmap_read();
@@ -1102,45 +1123,10 @@ static void run_writable_tests(void)
 	test_shared_sees_shared_write(NULL);
 	test_shared_write_races_read();
 	if (base_file) {
+		if (!pcache)
+			test_map_private_page_cache();
 		test_map_private_sees_write(base_file);
 		test_shared_sees_shared_write(base_file);
-	}
-}
-
-int main(int argc, char *argv[])
-{
-	if (argc != 2 && argc != 3) {
-		fprintf(stderr, "Usage: %s <mountpoint> [base-file]\n", argv[0]);
-		return 1;
-	}
-	mountpoint = argv[1];
-	base_file = argc == 3 ? argv[2] : NULL;
-	PAGE_SIZE = sysconf(_SC_PAGESIZE);
-
-	printf("DAXFS mmap test suite\n");
-	printf("Mountpoint: %s\n\n", mountpoint);
-
-	/* Verify mountpoint exists */
-	struct stat st;
-	if (stat(mountpoint, &st) < 0 || !S_ISDIR(st.st_mode)) {
-		fprintf(stderr, "Error: %s is not a valid directory\n", mountpoint);
-		return 1;
-	}
-
-	struct statvfs vfs;
-	if (statvfs(mountpoint, &vfs) < 0) {
-		perror("statvfs");
-		return 1;
-	}
-
-	if (vfs.f_flag & ST_RDONLY) {
-		if (!base_file) {
-			fprintf(stderr, "Error: a read-only image needs a base-file\n");
-			return 1;
-		}
-		test_map_private_page_cache();
-	} else {
-		run_writable_tests();
 	}
 
 	printf("\n========================================\n");
