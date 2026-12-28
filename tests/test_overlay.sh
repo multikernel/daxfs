@@ -1017,6 +1017,28 @@ test_mappings() {
     pass "Memory mappings"
 }
 
+test_mappings_base() {
+    run_test "Memory mappings of base image data"
+
+    if [ ! -x "$SCRIPT_DIR/test_mmap" ]; then
+        skip "test_mmap not built"
+        return
+    fi
+
+    rm -f "$BACKING_FILE"
+
+    ensure_unmounted
+    "$MKDAXFS" -d "$SPLIT_SOURCE" -H "$HEAP_DEV" -s 256M -O 128M -m "$MNT" \
+        -o "$BACKING_FILE" \
+        || { fail "Base mappings" "mkdaxfs failed"; return; }
+
+    local out
+    out=$("$SCRIPT_DIR/test_mmap" "$MNT" largefile.bin 2>&1) \
+        || { fail "Base mappings" "$(echo "$out" | grep FAIL)"; return; }
+
+    pass "Memory mappings of base image data"
+}
+
 test_empty_rename_atomic() {
     run_test "Replacing a file never leaves its name missing"
 
@@ -1383,6 +1405,7 @@ main() {
     test_readdir_no_space
     test_large_dir
     test_mappings
+    test_mappings_base
     test_split_only_empty_files
     test_rename_no_space
 
