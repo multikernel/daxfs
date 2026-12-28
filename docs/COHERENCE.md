@@ -20,7 +20,7 @@ coherence (see CXL3 below).
 The active backend is selected per mount (`mem_model=coherent|cxl3`, default
 `coherent`) and stored in `daxfs_info.mem_model`. All shared-memory
 synchronization is funneled through `daxfs/coherence.h`
-(`daxfs_cas64`, `daxfs_load_once64`, `daxfs_store_once64`,
+(`daxfs_cas64`, `daxfs_cas32`, `daxfs_load_once64`, `daxfs_store_once64`,
 `daxfs_publish_fence`, `daxfs_observe_fence`).
 
 ### COHERENT (default, supported)

@@ -23,10 +23,8 @@ enum daxfs_mem_model {
 };
 
 /*
- * 64-bit compare-and-swap on a shared field. Returns the value previously
- * at @ptr. Operates on the raw 64-bit word (callers pass host-order values
- * for fields stored little-endian; this matches the historical behavior and
- * is correct on little-endian hosts).
+ * Compare-and-swap on a little-endian 64-bit shared field. Takes and returns
+ * host-order values; returns the value previously at @ptr.
  */
 static inline u64 daxfs_cas64(enum daxfs_mem_model model,
 			      void *ptr, u64 old, u64 new)
@@ -39,10 +37,28 @@ static inline u64 daxfs_cas64(enum daxfs_mem_model model,
 		 * be globally atomic. If a device needs explicit assist, it goes
 		 * here.
 		 */
-		return cmpxchg((u64 *)ptr, old, new);
+		return le64_to_cpu(cmpxchg((__le64 *)ptr, cpu_to_le64(old),
+					   cpu_to_le64(new)));
 	case DAXFS_MEM_COHERENT:
 	default:
-		return cmpxchg((u64 *)ptr, old, new);
+		return le64_to_cpu(cmpxchg((__le64 *)ptr, cpu_to_le64(old),
+					   cpu_to_le64(new)));
+	}
+}
+
+/* As daxfs_cas64(), for a little-endian 32-bit shared field. */
+static inline u32 daxfs_cas32(enum daxfs_mem_model model,
+			      void *ptr, u32 old, u32 new)
+{
+	switch (model) {
+	case DAXFS_MEM_CXL3:
+		/* TODO(cxl): validate on hardware, as for daxfs_cas64(). */
+		return le32_to_cpu(cmpxchg((__le32 *)ptr, cpu_to_le32(old),
+					   cpu_to_le32(new)));
+	case DAXFS_MEM_COHERENT:
+	default:
+		return le32_to_cpu(cmpxchg((__le32 *)ptr, cpu_to_le32(old),
+					   cpu_to_le32(new)));
 	}
 }
 

@@ -36,19 +36,21 @@ static u64 slot_read(struct daxfs_pcache *pc, struct daxfs_pcache_slot *slot)
 	return daxfs_load_once64(pc->mem_model, &slot->state_tag);
 }
 
-static void pcache_inc_pending(struct daxfs_pcache_header *hdr)
+static void pcache_inc_pending(struct daxfs_pcache *pc)
 {
+	struct daxfs_pcache_header *hdr = pc->header;
 	u32 old_val, new_val;
 
 	do {
 		old_val = le32_to_cpu(READ_ONCE(hdr->pending_count));
 		new_val = old_val + 1;
-	} while (cmpxchg((u32 *)&hdr->pending_count,
-			 old_val, new_val) != old_val);
+	} while (daxfs_cas32(pc->mem_model, &hdr->pending_count,
+			     old_val, new_val) != old_val);
 }
 
-static void pcache_dec_pending(struct daxfs_pcache_header *hdr)
+static void pcache_dec_pending(struct daxfs_pcache *pc)
 {
+	struct daxfs_pcache_header *hdr = pc->header;
 	u32 old_val, new_val;
 
 	do {
@@ -56,8 +58,8 @@ static void pcache_dec_pending(struct daxfs_pcache_header *hdr)
 		if (old_val == 0)
 			break;
 		new_val = old_val - 1;
-	} while (cmpxchg((u32 *)&hdr->pending_count,
-			 old_val, new_val) != old_val);
+	} while (daxfs_cas32(pc->mem_model, &hdr->pending_count,
+			     old_val, new_val) != old_val);
 }
 
 /*
@@ -89,7 +91,7 @@ static int pcache_fill_slot(struct daxfs_pcache *pc, u32 slot_idx, u64 tag)
 		new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
 		if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) ==
 		    old_val)
-			pcache_dec_pending(pc->header);
+			pcache_dec_pending(pc);
 		return -ENOENT;
 	}
 
@@ -102,7 +104,7 @@ static int pcache_fill_slot(struct daxfs_pcache *pc, u32 slot_idx, u64 tag)
 		new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
 		if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) ==
 		    old_val)
-			pcache_dec_pending(pc->header);
+			pcache_dec_pending(pc);
 		return (int)n;
 	}
 
@@ -115,7 +117,7 @@ static int pcache_fill_slot(struct daxfs_pcache *pc, u32 slot_idx, u64 tag)
 	old_val = PCACHE_MAKE(PCACHE_STATE_PENDING, tag);
 	new_val = PCACHE_MAKE(PCACHE_STATE_VALID, tag);
 	if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) == old_val)
-		pcache_dec_pending(pc->header);
+		pcache_dec_pending(pc);
 
 	return 0;
 }
@@ -204,8 +206,8 @@ static void pcache_clock_sweep(struct daxfs_pcache *pc)
 	new_hand = (old_hand + PCACHE_SWEEP_BATCH) & pc->hash_mask;
 
 	/* Atomically advance the hand; if another kernel won the race, skip */
-	if (cmpxchg((u32 *)&pc->header->evict_hand,
-		    old_hand, new_hand) != old_hand)
+	if (daxfs_cas32(pc->mem_model, &pc->header->evict_hand,
+			old_hand, new_hand) != old_hand)
 		return;
 
 	for (i = 0; i < PCACHE_SWEEP_BATCH; i++) {
@@ -385,7 +387,7 @@ restart:
 			if (slot_cmpxchg(pc, &pc->slots[free_idx], val, new_val) != val)
 				goto restart;
 
-			pcache_inc_pending(pc->header);
+			pcache_inc_pending(pc);
 
 			if (!list_empty(&pc->backing_files)) {
 				pcache_fill_slot(pc, free_idx, desired_tag);
