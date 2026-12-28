@@ -224,6 +224,12 @@ static inline bool daxfs_valid_base_ino(struct daxfs_info *info, u64 ino)
 	return ino >= 1 && ino <= info->base_inode_count;
 }
 
+/* A corrupt image can give a longer length than the entry has room for */
+static inline u16 daxfs_dirent_name_len(const struct daxfs_dirent *de)
+{
+	return min_t(u16, le16_to_cpu(de->name_len), DAXFS_NAME_MAX);
+}
+
 /* Check if an offset is within the mapped memory region */
 static inline bool daxfs_valid_offset(struct daxfs_info *info, u64 offset,
 				      size_t len)

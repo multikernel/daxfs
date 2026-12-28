@@ -556,7 +556,7 @@ static int pcache_register_export_dir(struct daxfs_info *info,
 	for (i = 0; i < num_entries; i++) {
 		struct daxfs_dirent *de = &dirents[i];
 		u32 child_ino = le32_to_cpu(de->ino);
-		u16 name_len = le16_to_cpu(de->name_len);
+		u16 name_len = daxfs_dirent_name_len(de);
 		u32 mode = le32_to_cpu(de->mode);
 		char *child_path;
 
