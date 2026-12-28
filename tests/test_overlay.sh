@@ -236,6 +236,61 @@ test_static_readonly() {
     pass "Static image is read-only"
 }
 
+test_static_overlay() {
+    run_test "Writable image without a backing file"
+
+    ensure_unmounted
+    "$MKDAXFS" -d "$SOURCE_DIR" -H "$HEAP_DEV" -s "$IMAGE_SIZE" -O 16M -V \
+        -m "$MNT" \
+        || { fail "Static overlay" "mkdaxfs failed"; return; }
+
+    if [ "$(cat "$MNT/hello.txt")" != "Hello from base image" ] ||
+       [ "$(cat "$MNT/subdir/nested.txt")" != "File in subdir" ]; then
+        fail "Static overlay" "Wrong base image data"
+        return
+    fi
+
+    if ! echo "more" >> "$MNT/modify_me.txt" ||
+       ! echo "new" > "$MNT/subdir/new.txt" || ! rm "$MNT/hello.txt"; then
+        fail "Static overlay" "Image is not writable"
+        return
+    fi
+    echo 2 > /proc/sys/vm/drop_caches
+
+    if [ "$(cat "$MNT/modify_me.txt")" != $'Original content\nmore' ] ||
+       [ "$(cat "$MNT/subdir/new.txt")" != "new" ] ||
+       [ -e "$MNT/hello.txt" ]; then
+        fail "Static overlay" "Changes were lost"
+        return
+    fi
+
+    pass "Writable image without a backing file"
+}
+
+test_static_overlay_options() {
+    run_test "Overlay options of images without a backing file"
+
+    local image="$TEST_DIR/image.daxfs"
+
+    "$MKDAXFS" -d "$SOURCE_DIR" -o "$image" -O 16M > /dev/null \
+        || { fail "Overlay options" "mkdaxfs failed"; return; }
+    if [ "$(stat -c %s "$image")" -le $((16 * 1024 * 1024)) ]; then
+        fail "Overlay options" "Image file has no overlay"
+        return
+    fi
+
+    if "$MKDAXFS" -d "$SOURCE_DIR" -o "$image" -B 65536 > /dev/null 2>&1; then
+        fail "Overlay options" "-B was accepted without -O"
+        return
+    fi
+    if "$MKDAXFS" -d "$SOURCE_DIR" -o "$image" -C 64 > /dev/null 2>&1; then
+        fail "Overlay options" "-C was accepted without a backing file"
+        return
+    fi
+
+    pass "Overlay options of images without a backing file"
+}
+
 #
 # Split mode tests (overlay + pcache)
 #
@@ -1032,14 +1087,14 @@ test_mappings_base() {
     "$MKDAXFS" -d "$SPLIT_SOURCE" -H "$HEAP_DEV" -s 256M -O 128M -m "$MNT" \
         -o "$BACKING_FILE" \
         || { fail "Base mappings" "mkdaxfs failed"; return; }
-    out=$("$SCRIPT_DIR/test_mmap" "$MNT" largefile.bin 2>&1) \
+    out=$("$SCRIPT_DIR/test_mmap" "$MNT" largefile.bin pcache 2>&1) \
         || { fail "Base mappings" "$(echo "$out" | grep FAIL)"; return; }
 
     ensure_unmounted
-    "$MKDAXFS" -d "$SPLIT_SOURCE" -H "$HEAP_DEV" -s "$IMAGE_SIZE" -m "$MNT" \
-        || { fail "Base mappings" "mkdaxfs of a static image failed"; return; }
+    "$MKDAXFS" -d "$SPLIT_SOURCE" -H "$HEAP_DEV" -s 256M -O 128M -m "$MNT" \
+        || { fail "Base mappings" "mkdaxfs without a backing file failed"; return; }
     out=$("$SCRIPT_DIR/test_mmap" "$MNT" largefile.bin 2>&1) \
-        || { fail "Base mappings" "static: $out"; return; }
+        || { fail "Base mappings" "embedded: $(echo "$out" | grep FAIL)"; return; }
 
     pass "Memory mappings of base image data"
 }
@@ -1364,6 +1419,8 @@ main() {
     test_static_create
     test_static_read
     test_static_readonly
+    test_static_overlay
+    test_static_overlay_options
 
     # Split mode tests (overlay + pcache)
     setup_split

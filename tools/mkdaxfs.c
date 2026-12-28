@@ -1157,17 +1157,33 @@ static int dax_device_info(const char *dev_path, unsigned long long *phys_out,
 	return 0;
 }
 
+static size_t calculate_static_size(size_t base_size, uint32_t overlay_buckets,
+				    size_t overlay_pool_size)
+{
+	size_t end = block_size + base_size;
+
+	if (!overlay_pool_size)
+		return end;
+	return ALIGN(end, block_size) +
+	       calculate_overlay_region_size(overlay_buckets,
+					     overlay_pool_size);
+}
+
 /*
- * Write static daxfs image (read-only, no overlay)
- * Layout: [Superblock (4KB)] [Base Image (no sub-header)]
+ * Write daxfs image with embedded file data, read-only without an overlay
+ * Layout: [Superblock (4KB)] [Base Image (no sub-header)] [Overlay (optional)]
  */
 static int write_static_image(void *mem, size_t mem_size, const char *src_dir,
-			      size_t base_size)
+			      size_t base_size, uint32_t overlay_buckets,
+			      size_t overlay_pool_size)
 {
 	struct daxfs_super *super = mem;
 	uint64_t base_offset = block_size;
+	uint64_t overlay_offset = ALIGN(base_offset + base_size, block_size);
+	size_t total = calculate_static_size(base_size, overlay_buckets,
+					     overlay_pool_size);
 
-	if (base_offset + base_size > mem_size) {
+	if (total > mem_size) {
 		fprintf(stderr, "Error: image too large for allocated space\n");
 		return -1;
 	}
@@ -1175,13 +1191,20 @@ static int write_static_image(void *mem, size_t mem_size, const char *src_dir,
 	memset(mem, 0, mem_size);
 
 	/* Write superblock */
-	fill_super_common(super, base_offset + base_size);
+	fill_super_common(super, total);
 	fill_super_base(super, base_offset, base_size);
-
-	/* overlay_offset, overlay_size, pcache fields all zero */
 
 	/* Write embedded base image (no sub-header) */
 	write_base_image(mem + base_offset, base_size, src_dir, false);
+
+	if (overlay_pool_size) {
+		super->overlay_offset = htole64(overlay_offset);
+		super->overlay_size = htole64(total - overlay_offset);
+		super->overlay_bucket_count = htole32(overlay_buckets);
+		super->overlay_bucket_shift = htole32(calc_ilog2(overlay_buckets));
+		write_overlay_region(mem + overlay_offset, overlay_buckets,
+				     overlay_pool_size, file_count + 1);
+	}
 
 	printf("Image layout (static):\n");
 	printf("  Superblock:    0x%x - 0x%x\n", 0, block_size);
@@ -1189,13 +1212,13 @@ static int write_static_image(void *mem, size_t mem_size, const char *src_dir,
 	       (unsigned long)base_offset,
 	       (unsigned long)(base_offset + base_size),
 	       base_size);
+	if (overlay_pool_size)
+		printf("  Overlay:       0x%lx - 0x%lx (%zu bytes, %u buckets, %zu pool)\n",
+		       (unsigned long)overlay_offset, (unsigned long)total,
+		       total - overlay_offset, overlay_buckets,
+		       overlay_pool_size);
 
 	return 0;
-}
-
-static size_t calculate_static_size(size_t base_size)
-{
-	return block_size + base_size;
 }
 
 static void print_version(void)
@@ -1420,6 +1443,14 @@ int main(int argc, char *argv[])
 	if (split_mode || export_mode) {
 		if (!overlay_pool_size)
 			overlay_pool_size = DAXFS_DEFAULT_OVERLAY_POOL;
+	} else if (!empty_mode && pcache_slots) {
+		fprintf(stderr, "Error: -C/--pcache-slots needs file data outside the image (split or export mode)\n");
+		return 1;
+	}
+
+	if (overlay_buckets && !overlay_pool_size) {
+		fprintf(stderr, "Error: -B/--buckets requires -O/--overlay\n");
+		return 1;
 	}
 
 	/*
@@ -1527,13 +1558,19 @@ int main(int argc, char *argv[])
 		} else {
 			(void)calculate_offsets(false, false);
 			base_size = calculate_base_size(false);
-			total_size = calculate_static_size(base_size);
+			total_size = calculate_static_size(base_size, overlay_buckets,
+							   overlay_pool_size);
 
 			printf("Base image size: %zu bytes (%.2f MB)\n", base_size,
 			       (double)base_size / (1024 * 1024));
 			printf("Total image size: %zu bytes (%.2f MB)\n", total_size,
 			       (double)total_size / (1024 * 1024));
-			printf("Mode: static (read-only)\n");
+			if (overlay_pool_size)
+				printf("Overlay: %u buckets, %zu byte pool (%.2f MB)\n",
+				       overlay_buckets, overlay_pool_size,
+				       (double)overlay_pool_size / (1024 * 1024));
+			printf("Mode: static (%s)\n",
+			       has_overlay ? "writable" : "read-only");
 		}
 	}
 
@@ -1612,7 +1649,8 @@ int main(int argc, char *argv[])
 				return 1;
 			}
 		} else {
-			if (write_static_image(mem, max_size, src_dir, base_size) < 0) {
+			if (write_static_image(mem, max_size, src_dir, base_size,
+					       overlay_buckets, overlay_pool_size) < 0) {
 				munmap(mem, max_size);
 				close(dmabuf_fd);
 				return 1;
@@ -1753,7 +1791,8 @@ int main(int argc, char *argv[])
 				return 1;
 			}
 		} else {
-			if (write_static_image(mem, max_size, src_dir, base_size) < 0) {
+			if (write_static_image(mem, max_size, src_dir, base_size,
+					       overlay_buckets, overlay_pool_size) < 0) {
 				munmap(mem, max_size);
 				return 1;
 			}
@@ -1811,7 +1850,8 @@ int main(int argc, char *argv[])
 				return 1;
 			}
 		} else {
-			if (write_static_image(mem, total_size, src_dir, base_size) < 0) {
+			if (write_static_image(mem, total_size, src_dir, base_size,
+					       overlay_buckets, overlay_pool_size) < 0) {
 				munmap(mem, total_size);
 				return 1;
 			}
