@@ -54,7 +54,7 @@ bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
 	dirents = daxfs_get_base_dirents(info, parent_ino, &dirent_count);
 	for (i = 0; i < dirent_count; i++) {
 		struct daxfs_dirent *de = &dirents[i];
-		u16 child_name_len = le16_to_cpu(de->name_len);
+		u16 child_name_len = daxfs_dirent_name_len(de);
 
 		if (namelen == child_name_len &&
 		    memcmp(name, de->name, namelen) == 0) {
@@ -298,7 +298,7 @@ static bool daxfs_dir_is_empty(struct daxfs_info *info, struct inode *dir)
 	dirents = daxfs_get_base_dirents(info, dir->i_ino, &dirent_count);
 	for (i = 0; i < dirent_count; i++) {
 		struct daxfs_dirent *de = &dirents[i];
-		u16 name_len = le16_to_cpu(de->name_len);
+		u16 name_len = daxfs_dirent_name_len(de);
 
 		if (info->overlay) {
 			struct daxfs_ovl_dirent_entry *ode;
@@ -552,7 +552,7 @@ static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 	for (; ctx->pos - 2 < dirent_count; ctx->pos++) {
 		struct daxfs_dirent *de = &dirents[ctx->pos - 2];
 		u64 child_ino = le32_to_cpu(de->ino);
-		u16 name_len = le16_to_cpu(de->name_len);
+		u16 name_len = daxfs_dirent_name_len(de);
 		u32 mode = le32_to_cpu(de->mode);
 		unsigned char dtype;
 
