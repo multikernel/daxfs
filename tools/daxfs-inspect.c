@@ -441,7 +441,7 @@ static int cmd_overlay(void)
 
 			if ((char *)(de + 1) > (char *)mem + mem_size)
 				break;
-			if (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE)
+			if (le64_to_cpu(de->child) == DAXFS_OVL_CHILD_NONE)
 				tombstone_count++;
 			else
 				dirent_count++;

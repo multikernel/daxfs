@@ -1169,6 +1169,22 @@ test_empty_revalidate_races() {
     pass "Concurrent stat does not race local rename or create"
 }
 
+test_empty_exclusive_names() {
+    run_test "Two mounts racing for a name cannot both get it"
+
+    if [ ! -x "$SCRIPT_DIR/test_revalidate" ]; then
+        skip "test_revalidate not built"
+        return
+    fi
+
+    local out
+    out=$("$SCRIPT_DIR/test_revalidate" exclusive "$MNT" 2>&1) \
+        || { fail "Exclusive names" "$out"; return; }
+    log_verbose "$out"
+
+    pass "Two mounts racing for a name cannot both get it"
+}
+
 test_empty_readdir_changes() {
     mkdir "$MNT/scan"
     check_scan "Scan of an overlay directory while it changes" "$MNT/scan"
@@ -1566,6 +1582,7 @@ main() {
     test_empty_parallel_create
     test_empty_rename_atomic
     test_empty_revalidate_races
+    test_empty_exclusive_names
     test_empty_readdir_changes
     test_readdir_large_base
     test_readdir_no_space
