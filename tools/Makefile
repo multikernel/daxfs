@@ -6,12 +6,14 @@ CFLAGS += -I../include
 
 TARGETS = mkdaxfs daxfs-inspect
 
+HEADERS = ../include/daxfs_format.h ../include/daxfs_version.h
+
 all: $(TARGETS)
 
-mkdaxfs: mkdaxfs.c
+mkdaxfs: mkdaxfs.c $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ $<
 
-daxfs-inspect: daxfs-inspect.c
+daxfs-inspect: daxfs-inspect.c $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean:
