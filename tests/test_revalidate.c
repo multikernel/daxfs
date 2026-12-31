@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Check d_revalidate on peer mounts and under concurrent local mutations.
+ * Check d_revalidate on peer mounts and under concurrent local mutations, and
+ * that two mounts racing for a name cannot both get it.
  *
  * Usage:
  *   test_revalidate peer MOUNTPOINT [BASE_FILE]
  *   test_revalidate rename-mount MOUNTPOINT
  *   test_revalidate create-race MOUNTPOINT
  *   test_revalidate sibling-race MOUNTPOINT
+ *   test_revalidate exclusive MOUNTPOINT
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -37,6 +39,7 @@
 #define SIBLING_ITERS		2000
 #define SIBLING_CREATE_CAP	1000
 #define STAT_WORKERS		2
+#define EXCLUSIVE_ROUNDS	400
 
 static char cleanup_mnt[2][4096];
 static char cleanup_dir[4096];
@@ -741,11 +744,213 @@ static int test_sibling_race(const char *mnt)
 	return stale_enoent != 0 || stale_exists != 0 || worker_err || !ops;
 }
 
+static int try_create(const char *name, const char *own)
+{
+	int fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0644);
+
+	(void)own;
+	return fd < 0 ? -1 : close(fd);
+}
+
+static ino_t opened_ino;
+
+static int try_open(const char *name, const char *own)
+{
+	int fd = open(name, O_CREAT | O_WRONLY, 0644);
+	struct stat st;
+
+	(void)own;
+	if (fd < 0 || fstat(fd, &st))
+		return -1;
+	opened_ino = st.st_ino;
+	return close(fd);
+}
+
+static int try_mkdir(const char *name, const char *own)
+{
+	(void)own;
+	return mkdir(name, 0755);
+}
+
+static int try_symlink(const char *name, const char *own)
+{
+	return symlink(own, name);
+}
+
+static int try_link(const char *name, const char *own)
+{
+	return link(own, name);
+}
+
+static int try_rename_to(const char *name, const char *own)
+{
+	return renameat2(AT_FDCWD, own, AT_FDCWD, name, RENAME_NOREPLACE);
+}
+
+static int try_rename_from(const char *name, const char *own)
+{
+	return rename(name, own);
+}
+
+static int try_unlink(const char *name, const char *own)
+{
+	(void)own;
+	return unlink(name);
+}
+
+static const struct contest {
+	const char *what;
+	int (*try)(const char *name, const char *own);
+	int loser_err;		/* 0 if both sides should succeed */
+	int has_own;		/* Each side starts with a file of its own */
+	int has_name;		/* The contested name starts out existing */
+} contests[] = {
+	{ "create",	 try_create,	  EEXIST, 0, 0 },
+	{ "open",	 try_open,	  0,	  0, 0 },
+	{ "mkdir",	 try_mkdir,	  EEXIST, 0, 0 },
+	{ "symlink",	 try_symlink,	  EEXIST, 0, 0 },
+	{ "link",	 try_link,	  EEXIST, 1, 0 },
+	{ "rename-to",	 try_rename_to,	  EEXIST, 1, 0 },
+	{ "rename-from", try_rename_from, ENOENT, 0, 1 },
+	{ "unlink",	 try_unlink,	  ENOENT, 0, 1 },
+};
+
+struct exclusive_shared {
+	int arrived;
+	int err[2];
+	ino_t ino[2];
+};
+
+static void line_up(struct exclusive_shared *sh, int target)
+{
+	__atomic_add_fetch(&sh->arrived, 1, __ATOMIC_ACQ_REL);
+	while (__atomic_load_n(&sh->arrived, __ATOMIC_ACQUIRE) < target)
+		;
+}
+
+static void contend(const struct contest *t, const char *mnt, int side,
+		    int round, struct exclusive_shared *sh)
+{
+	char name[4096], own[4096];
+	struct stat st;
+
+	snprintf(name, sizeof(name), "%s/rv_ex/%s%d", mnt, t->what, round / 2);
+	snprintf(own, sizeof(own), "%s/rv_ex/own%d", mnt, side);
+
+	/* Look the names up early, so that both sides race in the overlay */
+	lstat(name, &st);
+	lstat(own, &st);
+
+	opened_ino = 0;
+	line_up(sh, 2);
+	sh->err[side] = t->try(name, own) ? errno : 0;
+	line_up(sh, 4);
+	if (opened_ino)
+		sh->ino[side] = opened_ino;
+	else
+		sh->ino[side] = lstat(name, &st) ? 0 : st.st_ino;
+}
+
+static int run_contest(const struct contest *t, const char *mnt,
+		       const char *peer, struct exclusive_shared *sh)
+{
+	int round, side, status, both = 0, other = 0, differ = 0;
+	char name[4096], own[2][4096], path[4096];
+	const char *winner;
+
+	for (side = 0; side < 2; side++)
+		snprintf(own[side], sizeof(own[side]), "%s/rv_ex/own%d", mnt,
+			 side);
+
+	for (round = 0; round < EXCLUSIVE_ROUNDS; round++) {
+		pid_t pid;
+
+		/* Every other round contends for a name deleted before */
+		snprintf(name, sizeof(name), "%s/rv_ex/%s%d", mnt, t->what,
+			 round / 2);
+		if (t->has_name)
+			write_text(name, "");
+		for (side = 0; side < 2 && t->has_own; side++)
+			write_text(own[side], "");
+
+		sh->arrived = 0;
+		pid = fork();
+		if (pid < 0)
+			die("fork");
+		if (!pid) {
+			prctl(PR_SET_PDEATHSIG, SIGKILL);
+			contend(t, peer, 1, round, sh);
+			_exit(0);
+		}
+		contend(t, mnt, 0, round, sh);
+		if (waitpid(pid, &status, 0) < 0 || status)
+			die("contender");
+
+		if (t->loser_err && !sh->err[0] && !sh->err[1])
+			both++;
+		else if (sh->err[0] + sh->err[1] != t->loser_err)
+			other++;
+		if (sh->ino[0] != sh->ino[1])
+			differ++;
+
+		/* Only the winner's mount knows the link count of its file */
+		winner = sh->err[0] ? peer : mnt;
+		snprintf(path, sizeof(path), "%s/rv_ex/%s%d", winner, t->what,
+			 round / 2);
+		if (remove(path) && errno != ENOENT)
+			die(path);
+		for (side = 0; side < 2; side++) {
+			snprintf(path, sizeof(path), "%s/rv_ex/own%d", winner,
+				 side);
+			if (remove(path) && errno != ENOENT)
+				die(path);
+		}
+	}
+
+	printf("%s: both_won=%d other_errors=%d differ=%d\n", t->what, both,
+	       other, differ);
+	return both || other || differ;
+}
+
+static int test_exclusive(const char *mnt)
+{
+	char peer[] = "/tmp/daxfs_reval_peer.XXXXXX";
+	struct exclusive_shared *sh;
+	char dir[4096];
+	unsigned int i;
+	int ret = 0;
+
+	if (!mkdtemp(peer))
+		die("mkdtemp");
+	mount_again(mnt, peer);
+	register_cleanup(peer, NULL, peer);
+
+	sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE,
+		  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (sh == MAP_FAILED)
+		die("mmap");
+	snprintf(dir, sizeof(dir), "%s/rv_ex", mnt);
+	if (mkdir(dir, 0755) < 0)
+		die("mkdir");
+
+	/* fork() must not copy unwritten output */
+	setvbuf(stdout, NULL, _IONBF, 0);
+	for (i = 0; i < sizeof(contests) / sizeof(contests[0]); i++)
+		ret |= run_contest(&contests[i], mnt, peer, sh);
+
+	rmdir(dir);
+	munmap(sh, sizeof(*sh));
+	umount(peer);
+	rmdir(peer);
+	clear_cleanup();
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3 || argc > 4) {
 		fprintf(stderr,
-			"Usage: %s {peer|rename-mount|create-race|sibling-race} MOUNTPOINT [BASE_FILE]\n",
+			"Usage: %s {peer|rename-mount|create-race|sibling-race|exclusive} MOUNTPOINT [BASE_FILE]\n",
 			argv[0]);
 		return 2;
 	}
@@ -757,6 +962,8 @@ int main(int argc, char **argv)
 		return test_create_race(argv[2]);
 	if (!strcmp(argv[1], "sibling-race"))
 		return test_sibling_race(argv[2]);
+	if (!strcmp(argv[1], "exclusive"))
+		return test_exclusive(argv[2]);
 
 	fprintf(stderr, "Unknown mode: %s\n", argv[1]);
 	return 2;

@@ -78,7 +78,7 @@ A few shared fields are 32-bit and are not routed through the 64-bit
 coherence helpers; they are plain `cmpxchg`/`WRITE_ONCE` on `__le32`:
 
 - pcache `pending_count` and `evict_hand` (`pcache.c`).
-- dirent `child_mode` and `flags`; pcache slot `ref_bit` (advisory).
+- pcache slot `ref_bit` (advisory).
 
 These are bracketed by the routed `daxfs_publish_fence` for ordering. A CXL3
 backend that needs explicit cache management for sub-64-bit stores must add

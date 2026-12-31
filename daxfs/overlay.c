@@ -762,20 +762,16 @@ static int dirent_chain_append_unique(
 }
 
 /*
- * Point an existing dirent at a child inode and clear any tombstone.
- * The target is published before the tombstone is cleared so a reader
- * never observes a live entry with a stale child.
+ * Load what a dirent points at, see DAXFS_OVL_CHILD_*. Pairs with the CAS in
+ * daxfs_overlay_set_dirent(), so that the child's inode entry is visible.
  */
-static void dirent_set_live(enum daxfs_mem_model model,
-			    struct daxfs_ovl_dirent_entry *de,
-			    u64 child_ino, u32 child_mode)
+u64 daxfs_overlay_dirent_child(struct daxfs_info *info,
+			       struct daxfs_ovl_dirent_entry *de)
 {
-	daxfs_store_once64(model, &de->child_ino, child_ino);
-	/* child_mode/flags are 32-bit; not routed through the 64-bit helpers
-	 * (see docs/COHERENCE.md). The publish fence below orders them. */
-	WRITE_ONCE(de->child_mode, cpu_to_le32(child_mode));
-	daxfs_publish_fence(model);
-	WRITE_ONCE(de->flags, 0);
+	u64 child = daxfs_load_once64(info->mem_model, &de->child);
+
+	daxfs_observe_fence(info->mem_model);
+	return child;
 }
 
 /*
@@ -805,20 +801,17 @@ struct daxfs_ovl_dirent_entry *daxfs_overlay_lookup_dirent(
  */
 static void dirent_init(enum daxfs_mem_model model,
 			struct daxfs_ovl_dirent_entry *de,
-			u64 parent_ino, u64 child_ino, u32 child_mode,
-			const char *name, u16 name_len, u32 flags)
+			u64 parent_ino, const struct qstr *name, u64 child)
 {
 	de->type = cpu_to_le32(DAXFS_OVL_DIRENT);
-	de->flags = cpu_to_le32(flags);
 	de->parent_ino = cpu_to_le64(parent_ino);
-	de->child_ino = cpu_to_le64(child_ino);
-	de->child_mode = cpu_to_le32(child_mode);
-	de->name_len = cpu_to_le16(name_len);
+	de->child = cpu_to_le64(child);
+	de->name_len = cpu_to_le16(name->len);
 	memset(de->reserved, 0, sizeof(de->reserved));
 	de->next = cpu_to_le64(DAXFS_OVL_NO_NEXT);
 	de->dir_next = cpu_to_le64(DAXFS_OVL_NO_NEXT);
-	memcpy(de->name, name, name_len);
-	de->name[name_len] = '\0';
+	memcpy(de->name, name->name, name->len);
+	de->name[name->len] = '\0';
 	daxfs_publish_fence(model);
 }
 
@@ -895,93 +888,44 @@ static void overlay_dirlist_prepend(struct daxfs_overlay *ovl,
 }
 
 /*
- * Create a directory entry in overlay.
- *
- * Handles hash collisions: if the key already exists in the hash table
- * but belongs to a different dirent, the new entry is appended to the
- * collision chain in the pool rather than overwriting the bucket value.
+ * Add a dirent for a name that has none. If another host adds one first,
+ * return -EEXIST and that dirent in *existing.
  */
-int daxfs_overlay_create_dirent(struct daxfs_info *info,
-				u64 parent_ino, u64 child_ino,
-				u32 child_mode,
-				const char *name, u16 name_len)
+static int overlay_add_dirent(struct daxfs_info *info, u64 parent_ino,
+			      const struct qstr *name, u64 child,
+			      struct daxfs_ovl_dirent_entry **existing)
 {
 	struct daxfs_overlay *ovl = info->overlay;
-	u64 key;
-	u64 pool_off;
-	struct daxfs_ovl_dirent_entry *de, *head, *existing = NULL;
+	u64 key = dirent_key(parent_ino, name->name, name->len);
 	struct daxfs_ovl_dirlist_entry *dl;
+	struct daxfs_ovl_dirent_entry *head;
+	u64 pool_off;
 	int ret;
-
-	if (!ovl)
-		return -EROFS;
-
-	key = dirent_key(parent_ino, name, name_len);
-
-	/* Fast path: an entry for this exact name already exists. */
-	head = overlay_lookup(ovl, info, key);
-	if (head) {
-		de = dirent_chain_walk(ovl, head, parent_ino, name, name_len);
-		if (de) {
-			/* Reuse existing entry (e.g. un-delete); it is already
-			 * on the dir list. */
-			dirent_set_live(ovl->mem_model, de, child_ino, child_mode);
-			return 0;
-		}
-	}
 
 	/* Without a list to go on, the entry would never be listed */
 	dl = overlay_get_dirlist(ovl, info, parent_ino);
 	if (!dl)
 		return -ENOSPC;
 
-	/* Allocate our candidate entry. */
-	pool_off = overlay_pool_alloc(ovl, sizeof(*de), DAXFS_OVL_DIRENT);
+	pool_off = overlay_pool_alloc(ovl, sizeof(*head), DAXFS_OVL_DIRENT);
 	if (pool_off == (u64)-1)
 		return -ENOSPC;
 
-	de = ovl->pool + pool_off;
-	dirent_init(ovl->mem_model, de, parent_ino, child_ino, child_mode,
-		    name, name_len, 0);
+	dirent_init(ovl->mem_model, ovl->pool + pool_off, parent_ino, name,
+		    child);
 
-	if (head) {
-		/*
-		 * Key present but our name absent (hash collision). Append
-		 * only if still unique — another host may have raced us onto
-		 * the same name in the meantime.
-		 */
-		ret = dirent_chain_append_unique(ovl, head, parent_ino,
-						 name, name_len, pool_off,
-						 &existing);
-	} else {
-		/* Key absent: try to become the bucket owner for it. */
-		ret = overlay_insert(ovl, key, pool_off);
-		if (ret == -EEXIST) {
-			/* Another host owns the key now; append-if-unique. */
-			head = overlay_lookup(ovl, info, key);
-			if (!head) {
-				overlay_pool_free(ovl, pool_off,
-						  DAXFS_OVL_DIRENT);
-				return -EIO; /* Shouldn't happen */
-			}
-			ret = dirent_chain_append_unique(ovl, head, parent_ino,
-							 name, name_len,
-							 pool_off, &existing);
-		}
-	}
-
+	ret = overlay_insert(ovl, key, pool_off);
 	if (ret == -EEXIST) {
-		/*
-		 * Lost a concurrent create of the same name on another host.
-		 * Drop our entry and adopt the winner's, preserving the
-		 * one-dirent-per-name invariant across hosts.
-		 */
-		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DIRENT);
-		dirent_set_live(ovl->mem_model, existing, child_ino, child_mode);
-		return 0;
+		/* The bucket has this name, or others with the same hash */
+		head = overlay_lookup(ovl, info, key);
+		if (head)
+			ret = dirent_chain_append_unique(ovl, head, parent_ino,
+							 name->name, name->len,
+							 pool_off, existing);
+		else
+			ret = -EIO;
 	}
 	if (ret) {
-		/* Our entry was never linked; reclaim it. */
 		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DIRENT);
 		return ret;
 	}
@@ -991,95 +935,38 @@ int daxfs_overlay_create_dirent(struct daxfs_info *info,
 }
 
 /*
- * Delete a directory entry (insert tombstone).
+ * Change what a name points at from @old to @new, see DAXFS_OVL_CHILD_*.
+ * A deleted name keeps its dirent, as it may hide one in the base image.
  *
- * Walks the collision chain to find the exact entry. If the entry
- * doesn't exist in overlay (base image entry), creates a tombstone
- * and inserts/appends it.
+ * If another host changed the name first, leave it alone and return -EEXIST
+ * if it should not exist, -ENOENT if it is gone, or -ESTALE if it is now
+ * something else. The VFS looks the name up again on -ESTALE.
  */
-int daxfs_overlay_delete_dirent(struct daxfs_info *info,
-				u64 parent_ino,
-				const char *name, u16 name_len)
+int daxfs_overlay_set_dirent(struct daxfs_info *info, u64 parent_ino,
+			     const struct qstr *name, u64 old, u64 new)
 {
-	struct daxfs_overlay *ovl = info->overlay;
-	u64 key;
-	struct daxfs_ovl_dirent_entry *de, *head, *existing = NULL;
-	struct daxfs_ovl_dirlist_entry *dl;
-	u64 pool_off;
+	struct daxfs_ovl_dirent_entry *de;
+	u64 cur;
 	int ret;
 
-	if (!ovl)
+	if (!info->overlay)
 		return -EROFS;
 
-	key = dirent_key(parent_ino, name, name_len);
-
-	/* If the dirent already exists in overlay, just tombstone it. */
-	head = overlay_lookup(ovl, info, key);
-	if (head) {
-		de = dirent_chain_walk(ovl, head, parent_ino, name, name_len);
-		if (de) {
-			WRITE_ONCE(de->flags,
-				   cpu_to_le32(DAXFS_OVL_DIRENT_TOMBSTONE));
-			daxfs_publish_fence(ovl->mem_model);
-			return 0;
-		}
+	de = daxfs_overlay_lookup_dirent(info, parent_ino, name->name,
+					 name->len);
+	if (!de) {
+		/* The name is still as in the base image, and so is @old */
+		ret = overlay_add_dirent(info, parent_ino, name, new, &de);
+		if (ret != -EEXIST)
+			return ret;
 	}
 
-	/*
-	 * Entry not in overlay — it's a base image entry. Create a tombstone.
-	 * It goes on the list too, as a later create reuses it.
-	 */
-	dl = overlay_get_dirlist(ovl, info, parent_ino);
-	if (!dl)
-		return -ENOSPC;
-
-	pool_off = overlay_pool_alloc(ovl, sizeof(*de), DAXFS_OVL_DIRENT);
-	if (pool_off == (u64)-1)
-		return -ENOSPC;
-
-	de = ovl->pool + pool_off;
-	dirent_init(ovl->mem_model, de, parent_ino, 0, 0, name, name_len,
-		    DAXFS_OVL_DIRENT_TOMBSTONE);
-
-	if (head) {
-		/* Key present, name absent (hash collision): append-if-unique. */
-		ret = dirent_chain_append_unique(ovl, head, parent_ino,
-						 name, name_len, pool_off,
-						 &existing);
-	} else {
-		ret = overlay_insert(ovl, key, pool_off);
-		if (ret == -EEXIST) {
-			/* Concurrent insert — append-if-unique to their chain. */
-			head = overlay_lookup(ovl, info, key);
-			if (!head) {
-				overlay_pool_free(ovl, pool_off,
-						  DAXFS_OVL_DIRENT);
-				return -EIO;
-			}
-			ret = dirent_chain_append_unique(ovl, head, parent_ino,
-							 name, name_len,
-							 pool_off, &existing);
-		}
-	}
-
-	if (ret == -EEXIST) {
-		/*
-		 * Another host raced us onto the same name; drop our entry and
-		 * tombstone the existing one instead of appending a duplicate.
-		 */
-		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DIRENT);
-		WRITE_ONCE(existing->flags,
-			   cpu_to_le32(DAXFS_OVL_DIRENT_TOMBSTONE));
-		daxfs_publish_fence(ovl->mem_model);
+	cur = daxfs_cas64(info->mem_model, &de->child, old, new);
+	if (cur == old)
 		return 0;
-	}
-	if (ret) {
-		overlay_pool_free(ovl, pool_off, DAXFS_OVL_DIRENT);
-		return ret;
-	}
-
-	overlay_dirlist_prepend(ovl, dl, pool_off);
-	return 0;
+	if (old == DAXFS_OVL_CHILD_NONE)
+		return -EEXIST;
+	return cur == DAXFS_OVL_CHILD_NONE ? -ENOENT : -ESTALE;
 }
 
 /*
@@ -1114,8 +1001,7 @@ static bool overlay_emit_dirent(struct daxfs_info *info,
 				struct daxfs_ovl_dirent_entry *de,
 				u64 parent_ino, struct dir_context *ctx)
 {
-	u32 mode;
-	u64 ino;
+	u64 child;
 	u16 name_len;
 	unsigned char dtype;
 
@@ -1124,7 +1010,8 @@ static bool overlay_emit_dirent(struct daxfs_info *info,
 		return true;
 
 	/* Skip tombstones */
-	if (le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE)
+	child = daxfs_overlay_dirent_child(info, de);
+	if (child == DAXFS_OVL_CHILD_NONE)
 		return true;
 
 	name_len = le16_to_cpu(de->name_len);
@@ -1132,17 +1019,15 @@ static bool overlay_emit_dirent(struct daxfs_info *info,
 	if (daxfs_name_exists_base(info, parent_ino, de->name, name_len, NULL))
 		return true;
 
-	mode = le32_to_cpu(de->child_mode);
-	ino = le64_to_cpu(de->child_ino);
-
-	switch (mode & S_IFMT) {
+	switch (DAXFS_OVL_CHILD_MODE(child)) {
 	case S_IFREG: dtype = DT_REG; break;
 	case S_IFDIR: dtype = DT_DIR; break;
 	case S_IFLNK: dtype = DT_LNK; break;
 	default: dtype = DT_UNKNOWN; break;
 	}
 
-	return dir_emit(ctx, de->name, name_len, ino, dtype);
+	return dir_emit(ctx, de->name, name_len, DAXFS_OVL_CHILD_INO(child),
+			dtype);
 }
 
 /*
@@ -1186,7 +1071,7 @@ bool daxfs_overlay_dir_has_entries(struct daxfs_info *info, u64 parent_ino)
 			return false;
 
 		if (le64_to_cpu(de->parent_ino) == parent_ino &&
-		    !(le32_to_cpu(de->flags) & DAXFS_OVL_DIRENT_TOMBSTONE))
+		    daxfs_overlay_dirent_child(info, de) != DAXFS_OVL_CHILD_NONE)
 			return true;
 
 		off = daxfs_load_once64(ovl->mem_model, &de->dir_next);

@@ -299,13 +299,10 @@ extern int daxfs_overlay_alloc_pages_batch(struct daxfs_info *info, u64 ino,
 extern struct daxfs_ovl_dirent_entry *daxfs_overlay_lookup_dirent(
 	struct daxfs_info *info, u64 parent_ino,
 	const char *name, u16 name_len);
-extern int daxfs_overlay_create_dirent(struct daxfs_info *info,
-				       u64 parent_ino, u64 child_ino,
-				       u32 child_mode,
-				       const char *name, u16 name_len);
-extern int daxfs_overlay_delete_dirent(struct daxfs_info *info,
-				       u64 parent_ino,
-				       const char *name, u16 name_len);
+extern u64 daxfs_overlay_dirent_child(struct daxfs_info *info,
+				      struct daxfs_ovl_dirent_entry *de);
+extern int daxfs_overlay_set_dirent(struct daxfs_info *info, u64 parent_ino,
+				    const struct qstr *name, u64 old, u64 new);
 extern u64 daxfs_overlay_alloc_ino(struct daxfs_info *info);
 extern int daxfs_overlay_iterate_dir(struct daxfs_info *info,
 				     u64 parent_ino,

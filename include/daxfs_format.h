@@ -130,7 +130,7 @@ _Static_assert(sizeof(struct daxfs_dirent) == DAXFS_DIRENT_SIZE,
  */
 
 #define DAXFS_OVERLAY_MAGIC	0x6f766c79	/* "ovly" */
-#define DAXFS_OVERLAY_VERSION	7
+#define DAXFS_OVERLAY_VERSION	8
 
 /* Entry types, stored in keys and in pool entries other than data pages */
 #define DAXFS_OVL_INODE		1
@@ -138,8 +138,16 @@ _Static_assert(sizeof(struct daxfs_dirent) == DAXFS_DIRENT_SIZE,
 #define DAXFS_OVL_DIRENT	3
 #define DAXFS_OVL_DIRLIST	4	/* Per-directory dirent list head */
 
-/* Dirent flags */
-#define DAXFS_OVL_DIRENT_TOMBSTONE	(1 << 0)
+/*
+ * What a dirent points at: the file type (S_IFMT bits) in bits[63:32] and the
+ * inode number in bits[31:0]. They share a word so that a single CAS creates,
+ * replaces or deletes a name, and only one of several racing kernels wins.
+ */
+#define DAXFS_OVL_CHILD_NONE		0	/* The name is deleted */
+#define DAXFS_OVL_CHILD_MAKE(mode, ino)	\
+	(((__u64)((mode) & 0170000) << 32) | (ino))
+#define DAXFS_OVL_CHILD_MODE(v)		((__u32)((v) >> 32))
+#define DAXFS_OVL_CHILD_INO(v)		((v) & 0xffffffffULL)
 
 /* Inode flags */
 #define DAXFS_OVL_INODE_NO_BASE		(1 << 0)	/* Base data truncated away */
@@ -293,12 +301,10 @@ struct daxfs_ovl_inode_entry {
 
 struct daxfs_ovl_dirent_entry {
 	__le32 type;		/* DAXFS_OVL_DIRENT */
-	__le32 flags;		/* DAXFS_OVL_DIRENT_TOMBSTONE etc. */
-	__le64 parent_ino;
-	__le64 child_ino;
-	__le32 child_mode;
 	__le16 name_len;
 	__u8   reserved[2];
+	__le64 parent_ino;
+	__le64 child;		/* CAS target: DAXFS_OVL_CHILD_* */
 	__le64 next;		/* Pool offset of next entry in hash chain,
 				 * DAXFS_OVL_NO_NEXT = end of chain */
 	__le64 dir_next;	/* Next dirent in same directory's list,

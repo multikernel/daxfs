@@ -127,21 +127,9 @@ static inline void daxfs_dentry_update_end(struct dentry *dentry)
 	WRITE_ONCE(dentry->d_fsdata, (void *)(seq + 1));
 }
 
-/*
- * Check whether an overlay dirent is live and load its target inode number.
- * Pairs with daxfs_publish_fence() in dirent_set_live().
- */
-static bool daxfs_dirent_is_live(struct daxfs_info *info,
-				 struct daxfs_ovl_dirent_entry *de,
-				 u64 *ino_out)
+static u64 daxfs_dirent_child(const struct inode *inode)
 {
-	if (le32_to_cpu(READ_ONCE(de->flags)) & DAXFS_OVL_DIRENT_TOMBSTONE)
-		return false;
-
-	daxfs_observe_fence(info->mem_model);
-	if (ino_out)
-		*ino_out = daxfs_load_once64(info->mem_model, &de->child_ino);
-	return true;
+	return DAXFS_OVL_CHILD_MAKE(inode->i_mode, inode->i_ino);
 }
 
 /*
@@ -166,9 +154,12 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
 						 dentry->d_name.name,
 						 dentry->d_name.len);
 		if (de) {
-			if (!daxfs_dirent_is_live(info, de, &ino))
+			u64 child = daxfs_overlay_dirent_child(info, de);
+
+			if (child == DAXFS_OVL_CHILD_NONE)
 				return d_splice_alias(NULL, dentry);
-			inode = daxfs_iget(dir->i_sb, ino);
+			inode = daxfs_iget(dir->i_sb,
+					   DAXFS_OVL_CHILD_INO(child));
 			if (IS_ERR(inode))
 				return ERR_CAST(inode);
 			return d_splice_alias(inode, dentry);
@@ -237,16 +228,17 @@ static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	 * on this dentry instead of invalidating it before instantiation.
 	 */
 	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino, mode,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
+	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
+				       DAXFS_OVL_CHILD_NONE,
+				       daxfs_dirent_child(inode));
 	if (!ret)
 		d_instantiate(dentry, inode);
 	daxfs_dentry_update_end(dentry);
 	if (ret) {
 		clear_nlink(inode);
 		iput(inode);
-		return ret;
+		/* Without O_EXCL, have the VFS look up and open the winner's */
+		return ret == -EEXIST && !excl ? -ESTALE : ret;
 	}
 
 	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
@@ -291,10 +283,9 @@ static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 		return PTR_ERR(inode);
 
 	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino,
-					  mode | S_IFDIR,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
+	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
+				       DAXFS_OVL_CHILD_NONE,
+				       daxfs_dirent_child(inode));
 	if (!ret)
 		d_instantiate(dentry, inode);
 	daxfs_dentry_update_end(dentry);
@@ -363,9 +354,9 @@ static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 	if (!info->overlay)
 		return -EROFS;
 
-	ret = daxfs_overlay_delete_dirent(info, dir->i_ino,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
+	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
+				       daxfs_dirent_child(d_inode(dentry)),
+				       DAXFS_OVL_CHILD_NONE);
 	if (ret)
 		return ret;
 
@@ -395,8 +386,8 @@ static bool daxfs_dir_is_empty(struct daxfs_info *info, struct inode *dir)
 
 			ode = daxfs_overlay_lookup_dirent(info, dir->i_ino,
 							  de->name, name_len);
-			if (ode && (le32_to_cpu(ode->flags) &
-				    DAXFS_OVL_DIRENT_TOMBSTONE))
+			if (ode && daxfs_overlay_dirent_child(info, ode) ==
+				   DAXFS_OVL_CHILD_NONE)
 				continue;
 		}
 		return false;
@@ -474,10 +465,9 @@ static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 		return PTR_ERR(inode);
 
 	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_create_dirent(info, dir->i_ino, new_ino,
-					  S_IFLNK | 0777,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
+	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
+				       DAXFS_OVL_CHILD_NONE,
+				       daxfs_dirent_child(inode));
 	if (!ret)
 		d_instantiate(dentry, inode);
 	daxfs_dentry_update_end(dentry);
@@ -530,10 +520,9 @@ static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
 
 	/* New name -> same inode number. */
 	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_create_dirent(info, dir->i_ino, inode->i_ino,
-					  inode->i_mode,
-					  dentry->d_name.name,
-					  dentry->d_name.len);
+	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
+				       DAXFS_OVL_CHILD_NONE,
+				       daxfs_dirent_child(inode));
 	if (!ret) {
 		inc_nlink(inode);
 		ihold(inode);
@@ -570,6 +559,9 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	struct daxfs_info *info = DAXFS_SB(old_dir->i_sb);
 	struct inode *inode = d_inode(old_dentry);
 	struct inode *target = d_inode(new_dentry);
+	u64 child = daxfs_dirent_child(inode);
+	u64 replaced = target ? daxfs_dirent_child(target) :
+				DAXFS_OVL_CHILD_NONE;
 	int ret;
 
 	if (!info->overlay)
@@ -590,29 +582,28 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	daxfs_dentry_update_begin(new_dentry);
 
 	/* Step 1: Set new dirent (file becomes visible in new location) */
-	ret = daxfs_overlay_create_dirent(info, new_dir->i_ino, inode->i_ino,
-					  inode->i_mode,
-					  new_dentry->d_name.name,
-					  new_dentry->d_name.len);
-	if (ret)
+	ret = daxfs_overlay_set_dirent(info, new_dir->i_ino,
+				       &new_dentry->d_name, replaced, child);
+	if (ret) {
+		/* Look again, unless the new name must not exist */
+		if (ret == -ENOENT ||
+		    (ret == -EEXIST && !(flags & RENAME_NOREPLACE)))
+			ret = -ESTALE;
 		goto out_update;
+	}
 
 	/* Step 2: Remove old dirent (file disappears from old location) */
-	ret = daxfs_overlay_delete_dirent(info, old_dir->i_ino,
-					  old_dentry->d_name.name,
-					  old_dentry->d_name.len);
+	ret = daxfs_overlay_set_dirent(info, old_dir->i_ino,
+				       &old_dentry->d_name, child,
+				       DAXFS_OVL_CHILD_NONE);
 	if (ret) {
-		/* Undo step 1. Its dirent exists, so this needs no space. */
-		if (target)
-			daxfs_overlay_create_dirent(info, new_dir->i_ino,
-						    target->i_ino,
-						    target->i_mode,
-						    new_dentry->d_name.name,
-						    new_dentry->d_name.len);
-		else
-			daxfs_overlay_delete_dirent(info, new_dir->i_ino,
-						    new_dentry->d_name.name,
-						    new_dentry->d_name.len);
+		/*
+		 * Undo step 1. Its dirent exists, so this needs no space. It
+		 * only fails if another host changed the new name since, and
+		 * then that change stands.
+		 */
+		daxfs_overlay_set_dirent(info, new_dir->i_ino,
+					 &new_dentry->d_name, child, replaced);
 		goto out_update;
 	}
 
@@ -677,11 +668,12 @@ static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 			ode = daxfs_overlay_lookup_dirent(info, dir->i_ino,
 							  de->name, name_len);
 			if (ode) {
-				if (le32_to_cpu(ode->flags) &
-				    DAXFS_OVL_DIRENT_TOMBSTONE)
+				u64 child = daxfs_overlay_dirent_child(info, ode);
+
+				if (child == DAXFS_OVL_CHILD_NONE)
 					continue;
-				child_ino = le64_to_cpu(ode->child_ino);
-				mode = le32_to_cpu(ode->child_mode);
+				child_ino = DAXFS_OVL_CHILD_INO(child);
+				mode = DAXFS_OVL_CHILD_MODE(child);
 			}
 		}
 
@@ -734,8 +726,7 @@ static int daxfs_d_revalidate_common(struct inode *dir,
 	struct daxfs_ovl_dirent_entry *de;
 	struct inode *inode;
 	unsigned long seq;
-	bool live;
-	u64 ino = 0;
+	u64 child;
 
 	if (READ_ONCE(dentry->d_parent) == dentry || !info->overlay)
 		return 1;
@@ -795,14 +786,9 @@ retry:
 	if (!de)
 		return 1;
 
-	live = daxfs_dirent_is_live(info, de, &ino);
-
-	if (!inode) {
-		if (!live)
-			return 1;
-	} else if (live && inode->i_ino == ino) {
+	child = daxfs_overlay_dirent_child(info, de);
+	if (DAXFS_OVL_CHILD_INO(child) == (inode ? inode->i_ino : 0))
 		return 1;
-	}
 
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
