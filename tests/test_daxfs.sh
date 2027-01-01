@@ -223,6 +223,8 @@ t_inodes_reused() {
             seq -f "churn%g" 200 | xargs rm) ||
             { echo "round $i"; return 1; }
     done
+    # Deleted inodes must not take the space of new names
+    (cd "$MNT" && seq -f "name%g" 500 | xargs touch) || return 1
     echo data > "$MNT/churn1" && same "$(cat "$MNT/churn1")" data && host_matches
 }
 

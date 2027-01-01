@@ -299,6 +299,7 @@ static int scan(const char *src_dir)
 
 struct layout {
 	uint32_t participants;
+	uint32_t inodes;
 	uint32_t buckets;
 	uint32_t sets;
 	uint64_t bucket_offset;
@@ -355,6 +356,7 @@ static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 		return -1;
 	}
 
+	l->inodes = room;
 	l->buckets = buckets;
 	l->bucket_offset = sizeof(struct daxfs_super);
 	l->pool_offset = l->bucket_offset +
@@ -521,6 +523,7 @@ static int write_region(void *mem, const struct layout *l)
 	super->data_offset = htole64(l->data_offset);
 	super->bucket_count = htole32(l->buckets);
 	super->set_count = htole32(l->sets);
+	super->max_inodes = htole32(l->inodes);
 	super->next_ino = htole64((uint64_t)inode_count + 1);
 	/* A mount of an earlier region here must not find its id again */
 	super->id_count = htole64(time(NULL));
