@@ -8,19 +8,17 @@
  * - Multiple mappings
  * - Truncate with active mappings
  * - Fork with shared mappings
- * - MAP_PRIVATE page cache sharing and coherency with write()
+ * - MAP_PRIVATE page sharing between mounts and coherency with write()
  * - MAP_SHARED writes to a page first faulted in by a read
  *
- * Usage: ./test_mmap <mountpoint> [base-file [pcache]]
+ * Usage: ./test_mmap <mountpoint> [base-file [peer]]
  *
- * base-file names a file of at least one page in the base image of an
- * image with an overlay; the tests of base image data need it. They
- * overwrite its first byte. Say pcache if the image has a shared page cache:
- * private mappings do not share pages then, so that test is left out.
+ * base-file names a file of at least two pages that came from the host
+ * directory. The tests overwrite the first byte of each. peer is a second
+ * mount of the same region.
  */
 
 #define _GNU_SOURCE
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +32,7 @@
 
 static const char *mountpoint;
 static const char *base_file;
+static const char *peer;
 static int tests_run = 0;
 static int tests_passed = 0;
 
@@ -696,7 +695,6 @@ static void test_mmap_persistence(void)
 
 #define PM_PRESENT	(1ULL << 63)
 #define PM_PFN_MASK	((1ULL << 55) - 1)
-#define KPF_LRU		5
 
 /* 0 if the page is not present, or its PFN is hidden (not root) */
 static uint64_t vaddr_pfn(const void *addr)
@@ -711,32 +709,6 @@ static uint64_t vaddr_pfn(const void *addr)
 		entry = 0;
 	close(fd);
 	return (entry & PM_PRESENT) ? entry & PM_PFN_MASK : 0;
-}
-
-static int pfn_on_lru(uint64_t pfn)
-{
-	uint64_t flags = 0;
-	int fd = open("/proc/kpageflags", O_RDONLY);
-
-	if (fd < 0)
-		return -1;
-	if (pread(fd, &flags, sizeof(flags), pfn * sizeof(flags)) != sizeof(flags))
-		flags = 0;
-	close(fd);
-	return !!(flags & (1ULL << KPF_LRU));
-}
-
-/* Compaction first drains the per-CPU batches of pages bound for the LRU */
-static int drain_lru(void)
-{
-	int fd = open("/proc/sys/vm/compact_memory", O_WRONLY);
-	ssize_t ret;
-
-	if (fd < 0)
-		return -1;
-	ret = write(fd, "1", 1);
-	close(fd);
-	return ret == 1 ? 0 : -1;
 }
 
 static int create_filled(const char *path, char c, size_t size)
@@ -757,80 +729,57 @@ static int create_filled(const char *path, char c, size_t size)
 }
 
 /*
- * Test 11: MAP_PRIVATE pages of base image data come from the page cache,
- * so all mappings share one page that reclaim and migration can move
+ * Test 11: private mappings in all mounts show the one page in the region
  */
-static void test_map_private_page_cache(void)
+static void test_map_private_one_page(void)
 {
+	const char *mounts[] = { mountpoint, mountpoint, peer };
+	char *map[3] = { MAP_FAILED, MAP_FAILED, MAP_FAILED };
+	uint64_t pfn[3];
 	char path[256];
-	char *map1, *map2;
-	uint64_t pfn1, pfn2;
-	char c;
-	int fd;
+	int i, fd;
 
-	TEST_START("MAP_PRIVATE read faults share a page cache page");
-	test_path(path, sizeof(path), base_file);
+	TEST_START("MAP_PRIVATE maps the same page in every mount");
 
-	fd = open(path, O_RDONLY);
-	if (fd < 0) {
-		TEST_FAIL("open: %s", strerror(errno));
-		return;
-	}
-	if (pread(fd, &c, 1, PAGE_SIZE - 1) != 1) {
-		TEST_FAIL("%s is shorter than a page", base_file);
+	for (i = 0; i < 3; i++) {
+		snprintf(path, sizeof(path), "%s/%s", mounts[i], base_file);
+		fd = open(path, O_RDONLY);
+		if (fd < 0) {
+			TEST_FAIL("open: %s", strerror(errno));
+			goto out;
+		}
+		map[i] = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
 		close(fd);
-		return;
+		if (map[i] == MAP_FAILED) {
+			TEST_FAIL("mmap: %s", strerror(errno));
+			goto out;
+		}
+		(void)*(volatile char *)map[i];
+		pfn[i] = vaddr_pfn(map[i]);
 	}
-
-	map1 = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
-	map2 = mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (map1 == MAP_FAILED || map2 == MAP_FAILED) {
-		TEST_FAIL("mmap: %s", strerror(errno));
-		goto out;
-	}
-
-	if (map1[PAGE_SIZE - 1] != c || map2[PAGE_SIZE - 1] != c) {
-		TEST_FAIL("wrong data");
-		goto out;
-	}
-
-	pfn1 = vaddr_pfn(map1);
-	pfn2 = vaddr_pfn(map2);
-	if (!pfn1 || !pfn2) {
+	if (!pfn[0]) {
 		printf("SKIP (PFNs need root)\n");
 		tests_run--;
 		goto out;
 	}
-	if (pfn1 != pfn2) {
-		TEST_FAIL("mappings got separate pages (pfn %#llx, %#llx)",
-			  (unsigned long long)pfn1, (unsigned long long)pfn2);
+	if (pfn[1] != pfn[0] || pfn[2] != pfn[0]) {
+		TEST_FAIL("separate pages (pfn %#llx, %#llx, peer %#llx)",
+			  (unsigned long long)pfn[0],
+			  (unsigned long long)pfn[1],
+			  (unsigned long long)pfn[2]);
 		goto out;
 	}
-	if (drain_lru()) {
-		TEST_FAIL("compact_memory: %s", strerror(errno));
-		goto out;
-	}
-	/* Compaction may have moved it, which is as good */
-	pfn1 = vaddr_pfn(map1);
-	if (pfn_on_lru(pfn1) == 0) {
-		TEST_FAIL("page %#llx is not on the LRU",
-			  (unsigned long long)pfn1);
-		goto out;
-	}
-
 	TEST_PASS();
 out:
-	if (map1 != MAP_FAILED)
-		munmap(map1, PAGE_SIZE);
-	if (map2 != MAP_FAILED)
-		munmap(map2, PAGE_SIZE);
-	close(fd);
+	for (i = 0; i < 3; i++)
+		if (map[i] != MAP_FAILED)
+			munmap(map[i], PAGE_SIZE);
 }
 
 /*
  * Test 12: write() reaches MAP_PRIVATE pages the mapping has not written,
- * in mappings made before and after it, for a file of the overlay and,
- * with base_file, for base image data the write moves to the overlay
+ * in mappings made before and after it, for a new file and, with
+ * base_file, for one that came from the host
  */
 static void test_map_private_sees_write(const char *name)
 {
@@ -839,7 +788,7 @@ static void test_map_private_sees_write(const char *name)
 	char before;
 	int fd;
 
-	TEST_START(name ? "MAP_PRIVATE sees write() to base image data" :
+	TEST_START(name ? "MAP_PRIVATE sees write() to host data" :
 			  "MAP_PRIVATE sees write()");
 	test_path(path, sizeof(path), name ? name : TEST_FILE);
 
@@ -886,7 +835,7 @@ out:
 }
 
 /*
- * Test 13: a read fault on a hole maps a copy of the page, and a later
+ * Test 13: a read fault maps the page read-only, and a later
  * write through the mapping, writable from the start or made so by
  * mprotect(), must still reach the file
  */
@@ -1086,15 +1035,14 @@ out:
 
 int main(int argc, char *argv[])
 {
-	bool pcache = argc == 4 && !strcmp(argv[3], "pcache");
-
-	if (argc < 2 || argc > 4 || (argc == 4 && !pcache)) {
-		fprintf(stderr, "Usage: %s <mountpoint> [base-file [pcache]]\n",
+	if (argc < 2 || argc > 4) {
+		fprintf(stderr, "Usage: %s <mountpoint> [base-file [peer]]\n",
 			argv[0]);
 		return 1;
 	}
 	mountpoint = argv[1];
 	base_file = argc >= 3 ? argv[2] : NULL;
+	peer = argc == 4 ? argv[3] : NULL;
 	PAGE_SIZE = sysconf(_SC_PAGESIZE);
 
 	printf("DAXFS mmap test suite\n");
@@ -1123,8 +1071,8 @@ int main(int argc, char *argv[])
 	test_shared_sees_shared_write(NULL);
 	test_shared_write_races_read();
 	if (base_file) {
-		if (!pcache)
-			test_map_private_page_cache();
+		if (peer)
+			test_map_private_one_page();
 		test_map_private_sees_write(base_file);
 		test_shared_sees_shared_write(base_file);
 	}

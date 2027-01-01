@@ -16,6 +16,7 @@ modules.builtin.modinfo
 # User-space tool binaries
 /tools/mkdaxfs
 /tools/daxfs-inspect
+/tests/mount_peer
 /tests/test_mmap
 /tests/test_rename
 /tests/test_readdir
@@ -24,6 +25,7 @@ modules.builtin.modinfo
 /tests/test_corrupt
 /tests/test_splice
 /tests/test_revalidate
+/tests/test_peers
 
 # Release tarballs
 /daxfs-*.tar.gz

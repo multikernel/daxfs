@@ -5,7 +5,7 @@
 
 uname -a
 status=0
-tests/test_overlay.sh -v || status=1
+tests/test_daxfs.sh -v || status=1
 
 # Bad page, oops, warning and soft lockup. Other bits are expected, since
 # daxfs is an unsigned out-of-tree module.

@@ -1,43 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Mount images with a corrupt root directory, without the validate option.
- * The directory entries end where the region ends, so that the kernel hits
- * unmapped memory if it reads too far.
+ * Mount regions with a corrupt superblock or tree.
  *
- * Usage: test_corrupt HEAP MOUNTPOINT EXPORT_DIR
+ * Usage: test_corrupt HEAP MOUNTPOINT
  */
 #include <dirent.h>
 #include <endian.h>
-#include <fcntl.h>
+#include <errno.h>
 #include <linux/dma-heap.h>
-#include <linux/mount.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
-#include "../include/daxfs_format.h"
+#include "peer.h"
 
-#define SLOTS	16
+#define PARTICIPANTS	2
+#define BUCKETS		16
 
-static const char *heap, *mnt, *export_dir;
-static size_t page;
+#define ROOT_REF	DAXFS_REF_MAKE(0)
+#define DIRENT_REF	DAXFS_REF_MAKE(2 * sizeof(struct daxfs_inode_entry))
 
-static void die(const char *what)
-{
-	perror(what);
-	exit(1);
-}
+/* All but the cache data, which follows */
+struct region {
+	struct daxfs_super super;
+	struct daxfs_bucket buckets[BUCKETS];
+	struct daxfs_inode_entry inodes[2];
+	struct daxfs_dirent_entry dirent;
+	struct daxfs_set set __attribute__((aligned(64)));
+	__le32 pins[DAXFS_SET_SLOTS][PARTICIPANTS];
+	__le64 fill;
+};
 
-static int alloc_region(size_t size)
+static size_t page, data_offset, total_size;
+static const char *heap, *mnt;
+
+static int alloc_region(void)
 {
 	struct dma_heap_allocation_data alloc = {
-		.len = size,
+		.len = total_size,
 		.fd_flags = O_RDWR | O_CLOEXEC,
 	};
 	int fd = open(heap, O_RDWR);
@@ -48,131 +50,178 @@ static int alloc_region(size_t size)
 	return alloc.fd;
 }
 
-/* [super][pcache: header, slots, data][base: inodes, directory entry] */
-static int make_image(uint64_t dir_size, uint64_t dir_offset, uint16_t name_len)
+static void insert(struct region *r, uint64_t key, uint64_t ref)
 {
-	size_t pcache_size = (2 + SLOTS) * page;
-	size_t base_offset = page + pcache_size;
-	size_t size = base_offset + 2 * page;
-	int fd = alloc_region(size);
-	char *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	struct daxfs_super *super = (void *)mem;
-	struct daxfs_pcache_header *pcache = (void *)(mem + page);
-	struct daxfs_base_inode *inodes = (void *)(mem + base_offset);
-	struct daxfs_dirent *de = (void *)(mem + size - DAXFS_DIRENT_SIZE);
+	uint32_t i = (uint32_t)daxfs_hash(key) % BUCKETS;
 
-	if (mem == MAP_FAILED)
-		die("mmap");
-
-	super->magic = htole32(DAXFS_SUPER_MAGIC);
-	super->version = htole32(DAXFS_VERSION);
-	super->block_size = htole32(page);
-	super->total_size = htole64(size);
-	super->base_offset = htole64(base_offset);
-	super->base_size = htole64(2 * page);
-	super->inode_count = htole32(2);
-	super->root_inode = htole32(DAXFS_ROOT_INO);
-	super->data_offset = htole64(page);
-	super->pcache_offset = htole64(page);
-	super->pcache_size = htole64(pcache_size);
-	super->pcache_slot_count = htole32(SLOTS);
-
-	pcache->magic = htole32(DAXFS_PCACHE_MAGIC);
-	pcache->version = htole32(DAXFS_PCACHE_VERSION);
-	pcache->slot_meta_offset = htole64(page);
-	pcache->slot_data_offset = htole64(2 * page);
-
-	inodes[0].ino = htole32(1);
-	inodes[0].mode = htole32(S_IFDIR | 0755);
-	inodes[0].nlink = htole32(2);
-	inodes[0].size = htole64(dir_size);
-	inodes[0].data_offset = htole64(dir_offset);
-	inodes[1].ino = htole32(2);
-	inodes[1].mode = htole32(S_IFREG | 0644);
-	inodes[1].nlink = htole32(1);
-
-	de->ino = htole32(2);
-	de->mode = htole32(S_IFREG | 0644);
-	de->name_len = htole16(name_len);
-	memset(de->name, 'A', sizeof(de->name));
-
-	munmap(mem, size);
-	return fd;
+	while (r->buckets[i].state_key)
+		i = (i + 1) % BUCKETS;
+	r->buckets[i].state_key = htole64(DAXFS_BUCKET_MAKE(key));
+	r->buckets[i].value = htole64(ref);
 }
 
-static void mount_image(int dmabuf)
+/* A root directory with one empty file */
+static void fill_region(struct region *r)
 {
-	int fs = syscall(__NR_fsopen, "daxfs", 0);
-	int m;
+	int i;
 
-	if (fs < 0)
-		die("fsopen");
-	if (syscall(__NR_fsconfig, fs, FSCONFIG_SET_FD, "dmabuf", NULL, dmabuf) ||
-	    syscall(__NR_fsconfig, fs, FSCONFIG_SET_STRING, "export",
-		    export_dir, 0) ||
-	    syscall(__NR_fsconfig, fs, FSCONFIG_CMD_CREATE, NULL, NULL, 0))
-		die("fsconfig");
-	m = syscall(__NR_fsmount, fs, 0, 0);
-	if (m < 0 || syscall(__NR_move_mount, m, "", AT_FDCWD, mnt,
-			     MOVE_MOUNT_F_EMPTY_PATH))
-		die("mount");
-	close(m);
-	close(fs);
-	close(dmabuf);
+	r->super.magic = htole32(DAXFS_SUPER_MAGIC);
+	r->super.version = htole32(DAXFS_VERSION);
+	r->super.block_size = htole32(page);
+	r->super.participant_count = htole32(PARTICIPANTS);
+	r->super.total_size = htole64(total_size);
+	r->super.bucket_offset = htole64(offsetof(struct region, buckets));
+	r->super.pool_offset = htole64(offsetof(struct region, inodes));
+	r->super.pool_size = htole64(offsetof(struct region, set) -
+				     offsetof(struct region, inodes));
+	r->super.set_offset = htole64(offsetof(struct region, set));
+	r->super.pin_offset = htole64(offsetof(struct region, pins));
+	r->super.fill_offset = htole64(offsetof(struct region, fill));
+	r->super.data_offset = htole64(data_offset);
+	r->super.bucket_count = htole32(BUCKETS);
+	r->super.set_count = htole32(1);
+	r->super.pool_alloc = r->super.pool_size;
+	r->super.next_ino = htole64(3);
+
+	for (i = 0; i < 2; i++) {
+		r->inodes[i].type = htole32(DAXFS_KEY_INODE);
+		r->inodes[i].mode = htole32(i ? S_IFREG | 0644 :
+						S_IFDIR | 0755);
+		r->inodes[i].nlink = htole32(1);
+		r->inodes[i].ino = htole64(i + 1);
+		insert(r, DAXFS_KEY_MAKE(DAXFS_KEY_INODE, i + 1),
+		       DAXFS_REF_MAKE(i * sizeof(r->inodes[0])));
+	}
+	r->inodes[0].children = htole64(DIRENT_REF);
+	r->inodes[1].name = htole64(DIRENT_REF);
+
+	r->dirent.type = htole32(DAXFS_KEY_DIRENT);
+	r->dirent.name_len = htole32(4);
+	r->dirent.parent_ino = htole64(DAXFS_ROOT_INO);
+	r->dirent.child = htole64(DAXFS_CHILD_MAKE(S_IFREG, 0, 2));
+	memcpy(r->dirent.name, "file", 4);
+	insert(r, daxfs_dirent_key(DAXFS_ROOT_INO, "file", 4), DIRENT_REF);
 }
 
-static void check(const char *what, uint64_t dir_size, uint64_t dir_offset,
-		  uint16_t name_len, int want_entries)
+static void no_change(struct region *r) { (void)r; }
+static void no_participants(struct region *r) { r->super.participant_count = 0; }
+static void many_participants(struct region *r)
 {
-	int entries = 0;
-	struct dirent *d;
+	r->super.participant_count = htole32(64);
+}
+static void odd_buckets(struct region *r) { r->super.bucket_count = htole32(15); }
+static void many_buckets(struct region *r)
+{
+	r->super.bucket_count = htole32(1U << 31);
+}
+static void too_large(struct region *r)
+{
+	r->super.total_size = htole64(total_size * 2);
+}
+static void pool_outside(struct region *r)
+{
+	r->super.pool_offset = htole64(1ULL << 40);
+}
+static void pool_wraps(struct region *r) { r->super.pool_size = htole64(-8ULL); }
+static void arrays_overlap(struct region *r)
+{
+	r->super.set_offset = r->super.pool_offset;
+}
+static void many_sets(struct region *r) { r->super.set_count = htole32(-1); }
+static void odd_data(struct region *r)
+{
+	r->super.data_offset = htole64(data_offset + 8);
+}
+static void no_root(struct region *r) { r->inodes[0].mode = htole32(S_IFREG); }
+static void long_name(struct region *r) { r->dirent.name_len = htole32(-1); }
+static void name_outside(struct region *r)
+{
+	r->inodes[0].children = htole64(DAXFS_REF_MAKE(1ULL << 40));
+}
+static void wrong_type(struct region *r)
+{
+	r->inodes[0].children = htole64(ROOT_REF);
+}
+static void name_loop(struct region *r) { r->dirent.dir_next = htole64(DIRENT_REF); }
+
+static const struct {
+	const char *what;
+	void (*change)(struct region *r);
+	int mounts;
+	int names;		/* -1 if all that matters is that it ends */
+} cases[] = {
+	{ "intact",		no_change,	   1, 1 },
+	{ "no participants",	no_participants,   0, 0 },
+	{ "many participants",	many_participants, 0, 0 },
+	{ "odd buckets",	odd_buckets,	   0, 0 },
+	{ "many buckets",	many_buckets,	   0, 0 },
+	{ "too large",		too_large,	   0, 0 },
+	{ "pool outside",	pool_outside,	   0, 0 },
+	{ "pool wraps",		pool_wraps,	   0, 0 },
+	{ "arrays overlap",	arrays_overlap,	   0, 0 },
+	{ "many sets",		many_sets,	   0, 0 },
+	{ "odd data",		odd_data,	   0, 0 },
+	{ "no root",		no_root,	   0, 0 },
+	{ "long name",		long_name,	   1, 0 },
+	{ "name outside",	name_outside,	   1, 0 },
+	{ "wrong type",		wrong_type,	   1, 0 },
+	{ "name loop",		name_loop,	   1, -1 },
+};
+
+static int check(unsigned int i)
+{
+	int fd = alloc_region(), names = 0, mounted;
+	struct region *r = mmap(NULL, total_size, PROT_READ | PROT_WRITE,
+				MAP_SHARED, fd, 0);
+	struct dirent *de;
+	struct stat st;
+	char path[4096];
 	DIR *dir;
 
-	mount_image(make_image(dir_size, dir_offset, name_len));
+	if (r == MAP_FAILED)
+		die("mmap");
+	fill_region(r);
+	cases[i].change(r);
+	munmap(r, total_size);
 
-	dir = opendir(mnt);
-	if (!dir)
-		die("opendir");
-	while ((d = readdir(dir))) {
-		if (d->d_name[0] == '.')
-			continue;
-		entries++;
-		if (strlen(d->d_name) != DAXFS_NAME_MAX) {
-			fprintf(stderr, "%s: name of %zu bytes\n", what,
-				strlen(d->d_name));
-			exit(1);
-		}
+	mounted = !mount_region(fd, mnt, NULL, 0);
+	if (mounted) {
+		dir = opendir(mnt);
+		if (!dir)
+			die("opendir");
+		while ((de = readdir(dir)))
+			names += de->d_name[0] != '.';
+		closedir(dir);
+		snprintf(path, sizeof(path), "%s/file", mnt);
+		stat(path, &st);
+		if (umount(mnt))
+			die("umount");
 	}
-	closedir(dir);
-	if (syscall(__NR_umount2, mnt, 0))
-		die("umount");
 
-	if (entries != want_entries) {
-		fprintf(stderr, "%s: %d entries, expected %d\n", what, entries,
-			want_entries);
-		exit(1);
-	}
+	if (mounted == cases[i].mounts &&
+	    (cases[i].names < 0 || names == cases[i].names))
+		return 0;
+	printf("%s: %s, %d names\n", cases[i].what,
+	       mounted ? "mounted" : "not mounted", names);
+	return 1;
 }
 
 int main(int argc, char **argv)
 {
-	uint64_t last;
+	unsigned int i;
+	int ret = 0;
 
-	if (argc != 4) {
-		fprintf(stderr, "Usage: %s HEAP MOUNTPOINT EXPORT_DIR\n", argv[0]);
-		return 1;
+	if (argc != 3) {
+		fprintf(stderr, "Usage: %s HEAP MOUNTPOINT\n", argv[0]);
+		return 2;
 	}
 	heap = argv[1];
 	mnt = argv[2];
-	export_dir = argv[3];
 	page = sysconf(_SC_PAGESIZE);
-	last = 2 * page - DAXFS_DIRENT_SIZE;
+	data_offset = (sizeof(struct region) + page - 1) / page * page;
+	total_size = data_offset + DAXFS_SET_SLOTS * page;
 
-	check("intact", DAXFS_DIRENT_SIZE, last, DAXFS_NAME_MAX, 1);
-	check("directory too long", 1000 * DAXFS_DIRENT_SIZE, last,
-	      DAXFS_NAME_MAX, 0);
-	check("directory out of range", DAXFS_DIRENT_SIZE, 1ULL << 40,
-	      DAXFS_NAME_MAX, 0);
-	check("name too long", DAXFS_DIRENT_SIZE, last, UINT16_MAX, 1);
-	return 0;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+		ret |= check(i);
+	return ret;
 }

@@ -4,8 +4,8 @@
  *
  * Usage: test_short_write FILE
  *
- * The first page of FILE must not have been written to since the image was
- * made. The write covers all of it, but only the first bytes of the buffer
+ * The first page of FILE must not have been written to since the region
+ * was made. The write covers all of it, but only the first bytes of the buffer
  * can be read.
  */
 #include <fcntl.h>
