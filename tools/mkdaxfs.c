@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * mkdaxfs - Create daxfs filesystem images
+ * mkdaxfs - Create a daxfs region in front of a directory
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  *
- * Creates a daxfs image from a directory tree. Can write to a file,
- * directly to physical memory via /dev/mem, allocate from a DMA
- * heap, or use a Device-DAX device (e.g., CXL memory) and mount
- * immediately.
+ * The region gets the names and attributes of everything in the directory, and
+ * an empty page cache. File data stays where it is until someone reads it.
  *
- * Modes:
- *   Static:  mkdaxfs -d /path/to/rootfs -o image.daxfs
- *   Split:   mkdaxfs -d /path/to/rootfs -H /dev/dma_heap/mk -m /mnt -o /data/rootfs.img
- *   Empty:   mkdaxfs --empty -H /dev/dma_heap/mk -m /mnt -s 256M
- *   DAX:     mkdaxfs -d /path/to/rootfs -D /dev/dax0.0 -m /mnt
+ *   mkdaxfs -d /srv/data -H /dev/dma_heap/system -m /mnt
+ *   mkdaxfs -d /srv/data -D /dev/dax0.0 -m /mnt
+ *   mkdaxfs -d /srv/data -D /dev/mem -p 0x100000000 -s 1G
  */
 
 #define _GNU_SOURCE
@@ -25,6 +21,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <dirent.h>
@@ -37,14 +34,12 @@
 #include "daxfs_format.h"
 #include "daxfs_version.h"
 
-#define DAXFS_DEFAULT_OVERLAY_POOL	(64ULL * 1024 * 1024)	/* 64MB default pool */
-#define DAXFS_DEFAULT_BUCKET_COUNT	65536			/* 64K buckets = 1MB */
+#define MIN_CACHE_SIZE		(64ULL << 20)	/* Unless -s is smaller */
+#define MIN_CACHE_SETS		16
+#define BYTES_PER_INODE		8192
+#define SPARE_INODES		1024
 
-/* Block size = native page size (stored in superblock, validated at mount) */
-static uint32_t block_size;
-
-/* Optional coherence backend override passed to the mount ("coherent"|"cxl3") */
-static const char *mem_model_opt;
+static uint32_t page_size;
 
 /* From linux/dma-heap.h */
 struct dma_heap_allocation_data {
@@ -74,883 +69,488 @@ struct lazy_cma_allocation_data {
 
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((__typeof__(x))(a) - 1))
 
-struct file_entry {
-	char path[PATH_MAX];
-	char name[DAXFS_NAME_MAX + 1];
+/*
+ * ============================================================================
+ * Scan
+ * ============================================================================
+ */
+
+struct inode {
 	struct stat st;
-	uint32_t ino;
-	uint32_t parent_ino;
-	uint64_t data_offset;
-	uint32_t child_count;
-	bool is_hardlink;
-	struct file_entry *next;
+	uint32_t nlink;		/* Names found, not what stat() says */
+	uint32_t first_name;
+	char *target;		/* Of a symlink */
+	uint32_t hash_next;
 };
 
-struct hardlink_entry {
-	dev_t dev;
-	ino_t src_ino;
-	uint32_t daxfs_ino;
-	uint64_t data_offset;
-	struct hardlink_entry *next;
+struct name {
+	uint32_t parent;	/* Index in inodes, like child */
+	uint32_t child;
+	char *name;
 };
 
-static struct file_entry *files_head;
-static struct file_entry *files_tail;
-static uint32_t file_count;
-static uint32_t next_ino = 1;
-static struct hardlink_entry *hardlink_map;
-static uint64_t backing_file_size;
+/* Index 0 is the root, which has no name. Inode numbers are the index + 1. */
+static struct inode *inodes;
+static uint32_t inode_count, inode_cap;
+static struct name *names;
+static uint32_t name_count, name_cap;
 
-static struct file_entry *find_by_path(const char *path)
+/* Files with more than one link, by device and inode number */
+#define LINK_HASH_SIZE	65536
+static uint32_t link_hash[LINK_HASH_SIZE];
+
+static uint64_t data_size;
+static uint64_t link_size;	/* Room for symlink targets */
+
+static void *grow(void *array, uint32_t count, uint32_t *cap, size_t size)
 {
-	struct file_entry *e;
-
-	for (e = files_head; e; e = e->next) {
-		if (strcmp(e->path, path) == 0)
-			return e;
+	if (count < *cap)
+		return array;
+	*cap = *cap ? *cap * 2 : 1024;
+	array = reallocarray(array, *cap, size);
+	if (!array) {
+		perror("out of memory");
+		exit(1);
 	}
-	return NULL;
+	return array;
 }
 
-static struct hardlink_entry *find_hardlink(dev_t dev, ino_t ino)
+static uint32_t add_inode(const struct stat *st)
 {
-	struct hardlink_entry *e;
-
-	for (e = hardlink_map; e; e = e->next) {
-		if (e->dev == dev && e->src_ino == ino)
-			return e;
-	}
-	return NULL;
+	inodes = grow(inodes, inode_count, &inode_cap, sizeof(*inodes));
+	inodes[inode_count] = (struct inode) { .st = *st };
+	return inode_count++;
 }
 
-static void add_hardlink(dev_t dev, ino_t ino, uint32_t daxfs_ino)
+static uint32_t find_or_add_inode(const struct stat *st)
 {
-	struct hardlink_entry *e = calloc(1, sizeof(*e));
+	uint32_t *head, i;
 
-	if (!e)
-		return;
-	e->dev = dev;
-	e->src_ino = ino;
-	e->daxfs_ino = daxfs_ino;
-	e->next = hardlink_map;
-	hardlink_map = e;
+	if (S_ISDIR(st->st_mode) || st->st_nlink < 2)
+		return add_inode(st);
+
+	head = &link_hash[daxfs_hash(st->st_ino ^ st->st_dev) % LINK_HASH_SIZE];
+	for (i = *head; i; i = inodes[i].hash_next)
+		if (inodes[i].st.st_ino == st->st_ino &&
+		    inodes[i].st.st_dev == st->st_dev)
+			return i;
+	i = add_inode(st);
+	inodes[i].hash_next = *head;
+	*head = i;
+	return i;
 }
 
-static struct file_entry *add_file(const char *path, struct stat *st)
+static bool is_mount_point(int dir_fd, const char *name)
 {
-	struct file_entry *e;
-	struct hardlink_entry *hl;
-	char *slash;
-	size_t name_len;
+	struct statx stx;
 
-	e = calloc(1, sizeof(*e));
-	if (!e)
-		return NULL;
-
-	strncpy(e->path, path, sizeof(e->path) - 1);
-	e->st = *st;
-
-	if (S_ISREG(st->st_mode) && st->st_nlink > 1) {
-		hl = find_hardlink(st->st_dev, st->st_ino);
-		if (hl) {
-			e->ino = hl->daxfs_ino;
-			e->is_hardlink = true;
-		} else {
-			e->ino = next_ino++;
-			add_hardlink(st->st_dev, st->st_ino, e->ino);
-		}
-	} else {
-		e->ino = next_ino++;
-	}
-
-	slash = strrchr(path, '/');
-	if (slash && slash[1])
-		name_len = strlen(slash + 1);
-	else
-		name_len = strlen(path);
-
-	if (name_len > DAXFS_NAME_MAX) {
-		fprintf(stderr, "Warning: name too long, truncating: %s\n",
-			slash ? slash + 1 : path);
-		name_len = DAXFS_NAME_MAX;
-	}
-
-	if (slash && slash[1])
-		strncpy(e->name, slash + 1, DAXFS_NAME_MAX);
-	else
-		strncpy(e->name, path, DAXFS_NAME_MAX);
-	e->name[DAXFS_NAME_MAX] = '\0';
-
-	if (!files_head) {
-		files_head = files_tail = e;
-	} else {
-		files_tail->next = e;
-		files_tail = e;
-	}
-	file_count++;
-
-	return e;
+	return !statx(dir_fd, name, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT, 0,
+		      &stx) &&
+	       (stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 }
 
-static int scan_directory_recursive(const char *base, const char *relpath)
+static int read_target(int dir_fd, const char *name, uint32_t i)
 {
-	char fullpath[PATH_MAX * 2];
-	char newrel[PATH_MAX];
-	DIR *dir;
+	char target[PATH_MAX];
+	ssize_t len = readlinkat(dir_fd, name, target, sizeof(target) - 1);
+
+	if (len < 0)
+		return -1;
+	target[len] = '\0';
+	inodes[i].target = strdup(target);
+	/* Some filesystems report another size */
+	inodes[i].st.st_size = len;
+	link_size += ALIGN(len + 1, 64);
+	return inodes[i].target ? 0 : -1;
+}
+
+/* Files the last region had no other place for, see README.md */
+static void report_stage_dir(int dir_fd, const char *src_dir)
+{
+	int fd = openat(dir_fd, DAXFS_STAGE_DIR, O_RDONLY | O_DIRECTORY);
+	DIR *dir = fd < 0 ? NULL : fdopendir(fd);
 	struct dirent *de;
-	struct stat st;
+	int count = 0;
 
-	if (relpath[0])
-		snprintf(fullpath, sizeof(fullpath), "%s/%s", base, relpath);
-	else
-		snprintf(fullpath, sizeof(fullpath), "%s", base);
-
-	dir = opendir(fullpath);
 	if (!dir) {
-		perror(fullpath);
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	while ((de = readdir(dir)))
+		count += strcmp(de->d_name, ".") && strcmp(de->d_name, "..");
+	closedir(dir);
+	if (count)
+		fprintf(stderr, "Warning: %s/%s has %d files of an earlier region that was not unmounted, which are left alone\n",
+			src_dir, DAXFS_STAGE_DIR, count);
+}
+
+/* Takes over @fd */
+static int scan_directory(int fd, uint32_t parent, const char *path)
+{
+	DIR *dir = fdopendir(fd);
+	struct dirent *de;
+
+	if (!dir) {
+		perror(path);
+		close(fd);
 		return -1;
 	}
 
-	while ((de = readdir(dir)) != NULL) {
-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+	while ((errno = 0, de = readdir(dir))) {
+		char *child_path;
+		struct stat st;
+		uint32_t i;
+		int ret = 0;
+
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
 			continue;
+		if (!parent && !strcmp(de->d_name, DAXFS_STAGE_DIR)) {
+			report_stage_dir(fd, path);
+			continue;
+		}
+		if (asprintf(&child_path, "%s/%s", path, de->d_name) < 0)
+			exit(1);
 
-		if (relpath[0])
-			snprintf(newrel, sizeof(newrel), "%s/%s", relpath, de->d_name);
-		else
-			snprintf(newrel, sizeof(newrel), "%s", de->d_name);
-
-		snprintf(fullpath, sizeof(fullpath), "%s/%s", base, newrel);
-
-		if (lstat(fullpath, &st) < 0) {
-			perror(fullpath);
+		if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+			perror(child_path);
+			goto fail;
+		}
+		if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) &&
+		    !S_ISLNK(st.st_mode)) {
+			fprintf(stderr, "Warning: %s is a special file, skipped\n",
+				child_path);
+			free(child_path);
+			continue;
+		}
+		if (is_mount_point(fd, de->d_name)) {
+			fprintf(stderr, "Warning: %s is a mount point, skipped\n",
+				child_path);
+			free(child_path);
 			continue;
 		}
 
-		add_file(newrel, &st);
+		i = find_or_add_inode(&st);
+		names = grow(names, name_count, &name_cap, sizeof(*names));
+		names[name_count] = (struct name) {
+			.parent = parent, .child = i, .name = strdup(de->d_name),
+		};
+		if (!names[name_count].name)
+			exit(1);
+		if (!inodes[i].nlink++) {
+			inodes[i].first_name = name_count;
+			if (S_ISREG(st.st_mode))
+				data_size += ALIGN((uint64_t)st.st_size,
+						   page_size);
+			if (S_ISLNK(st.st_mode))
+				ret = read_target(fd, de->d_name, i);
+		}
+		name_count++;
 
-		if (S_ISDIR(st.st_mode))
-			scan_directory_recursive(base, newrel);
+		if (S_ISDIR(st.st_mode)) {
+			int child = openat(fd, de->d_name,
+					   O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+
+			if (child < 0) {
+				perror(child_path);
+				goto fail;
+			}
+			ret = scan_directory(child, i, child_path);
+		} else if (ret) {
+			perror(child_path);
+		}
+		if (ret)
+			goto fail;
+		free(child_path);
+		continue;
+fail:
+		free(child_path);
+		closedir(dir);
+		return -1;
 	}
-
+	if (errno) {
+		perror(path);
+		closedir(dir);
+		return -1;
+	}
 	closedir(dir);
 	return 0;
 }
 
-static int scan_directory(const char *path)
+static int scan(const char *src_dir)
 {
+	int fd = open(src_dir, O_RDONLY | O_DIRECTORY);
 	struct stat st;
 
-	if (stat(path, &st) < 0) {
-		perror(path);
+	if (fd < 0 || fstat(fd, &st) < 0) {
+		perror(src_dir);
 		return -1;
 	}
-
-	add_file("", &st);
-
-	return scan_directory_recursive(path, "");
-}
-
-static void build_tree(void)
-{
-	struct file_entry *e, *parent;
-	char parent_path[PATH_MAX];
-	char *slash;
-
-	for (e = files_head; e; e = e->next) {
-		if (e->path[0] == '\0') {
-			e->parent_ino = 0;
-			continue;
-		}
-
-		snprintf(parent_path, sizeof(parent_path), "%s", e->path);
-		slash = strrchr(parent_path, '/');
-		if (slash)
-			*slash = '\0';
-		else
-			parent_path[0] = '\0';
-
-		parent = find_by_path(parent_path);
-		if (parent) {
-			e->parent_ino = parent->ino;
-			parent->child_count++;
-		}
-	}
+	add_inode(&st);
+	inodes[0].nlink = 1;
+	return scan_directory(fd, 0, src_dir);
 }
 
 /*
- * Unified offset calculation for both static and split modes.
- * In split mode, regular file data goes to backing file offsets.
+ * ============================================================================
+ * Layout
+ * ============================================================================
  */
-static int calculate_offsets(bool split, bool export)
+
+struct layout {
+	uint32_t participants;
+	uint32_t buckets;
+	uint32_t sets;
+	uint64_t bucket_offset;
+	uint64_t pool_offset;
+	uint64_t pool_size;
+	uint64_t set_offset;
+	uint64_t pin_offset;
+	uint64_t fill_offset;
+	uint64_t data_offset;
+	uint64_t total;
+};
+
+static void place(struct layout *l, uint64_t sets)
 {
-	struct file_entry *e;
-	struct hardlink_entry *hl;
-	uint64_t inode_offset = 0;  /* relative to base start */
-	uint64_t base_data_offset = ALIGN(inode_offset + file_count * DAXFS_INODE_SIZE,
-					  block_size);
-	uint64_t back_offset = 0;
+	uint64_t slots = sets * DAXFS_SET_SLOTS;
 
-	if (split && file_count > PCACHE_MAX_INO) {
-		fprintf(stderr, "Error: too many files for split mode (max %llu)\n",
-			(unsigned long long)PCACHE_MAX_INO);
-		return -1;
-	}
-
-	for (e = files_head; e; e = e->next) {
-		if (S_ISREG(e->st.st_mode)) {
-			if (e->is_hardlink) {
-				hl = find_hardlink(e->st.st_dev, e->st.st_ino);
-				if (hl)
-					e->data_offset = hl->data_offset;
-			} else if (split && export) {
-				/* Export mode: each file read from offset 0 */
-				e->data_offset = 0;
-			} else if (split) {
-				e->data_offset = back_offset;
-				back_offset += ALIGN(e->st.st_size, block_size);
-				hl = find_hardlink(e->st.st_dev, e->st.st_ino);
-				if (hl)
-					hl->data_offset = e->data_offset;
-			} else {
-				e->data_offset = base_data_offset;
-				base_data_offset += ALIGN(e->st.st_size, block_size);
-				hl = find_hardlink(e->st.st_dev, e->st.st_ino);
-				if (hl)
-					hl->data_offset = e->data_offset;
-			}
-
-			/*
-			 * Split/export mode addresses file data through the
-			 * pcache, whose tag holds page offsets up to
-			 * DAXFS_MAX_PGOFF. The last page of this file is
-			 * at (data_offset + size - 1) / block_size: in export
-			 * mode data_offset is 0 so this is the per-file offset;
-			 * in split mode it is the cumulative backing offset.
-			 * A larger page offset would alias an earlier page and
-			 * corrupt reads, so refuse to build the image.
-			 */
-			if (split && e->st.st_size > 0) {
-				uint64_t last_pgoff =
-					(e->data_offset +
-					 (uint64_t)e->st.st_size - 1) /
-					block_size;
-
-				if (last_pgoff > DAXFS_MAX_PGOFF) {
-					fprintf(stderr,
-						"Error: '%s' exceeds the split-mode addressable limit "
-						"(page offset %llu > max %llu, ~%llu bytes)\n",
-						e->path,
-						(unsigned long long)last_pgoff,
-						(unsigned long long)DAXFS_MAX_PGOFF,
-						(unsigned long long)((DAXFS_MAX_PGOFF + 1) *
-								     (uint64_t)block_size));
-					return -1;
-				}
-			}
-		} else if (S_ISLNK(e->st.st_mode)) {
-			e->data_offset = base_data_offset;
-			base_data_offset += ALIGN(e->st.st_size + 1, block_size);
-		} else if (S_ISDIR(e->st.st_mode) && e->child_count > 0) {
-			e->data_offset = base_data_offset;
-			base_data_offset += ALIGN(e->child_count * DAXFS_DIRENT_SIZE,
-						  block_size);
-		}
-	}
-
-	if (split)
-		backing_file_size = back_offset;
-
-	return 0;
+	l->sets = sets;
+	l->set_offset = ALIGN(l->pool_offset + l->pool_size, 64);
+	l->pin_offset = l->set_offset + sets * sizeof(struct daxfs_set);
+	l->fill_offset = ALIGN(l->pin_offset + slots * l->participants *
+			       sizeof(uint32_t), 64);
+	l->data_offset = ALIGN(l->fill_offset + (slots + 63) / 64 * 8,
+			       page_size);
+	l->total = l->data_offset + slots * page_size;
 }
 
 /*
- * Unified base size calculation.
- * In split mode, excludes regular file data size.
+ * Make room for @room inodes and as many names, and use the rest of @size for
+ * the page cache. Without a size, the cache has room for all files.
  */
-static size_t calculate_base_size(bool split)
+static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 {
-	struct file_entry *e;
-	uint64_t inode_offset = 0;
-	uint64_t data_offset = ALIGN(inode_offset + file_count * DAXFS_INODE_SIZE,
-				     block_size);
-	size_t total = data_offset;
+	uint64_t cache = data_size > MIN_CACHE_SIZE ? data_size : MIN_CACHE_SIZE;
+	uint64_t used = inode_count > name_count ? inode_count : name_count;
+	uint64_t buckets = 1, set_bytes = (uint64_t)DAXFS_SET_SLOTS * page_size;
+	uint64_t sets;
 
-	for (e = files_head; e; e = e->next) {
-		if (S_ISREG(e->st.st_mode)) {
-			if (!split && !e->is_hardlink)
-				total += ALIGN(e->st.st_size, block_size);
-		} else if (S_ISLNK(e->st.st_mode)) {
-			total += ALIGN(e->st.st_size + 1, block_size);
-		} else if (S_ISDIR(e->st.st_mode) && e->child_count > 0) {
-			total += ALIGN(e->child_count * DAXFS_DIRENT_SIZE, block_size);
-		}
+	if (!room) {
+		room = (size ? size : cache) / BYTES_PER_INODE;
+		if (room < used * 2 + SPARE_INODES)
+			room = used * 2 + SPARE_INODES;
 	}
-
-	return total;
-}
-
-static uint32_t prev_power_of_2(uint32_t v)
-{
-	v |= v >> 1;
-	v |= v >> 2;
-	v |= v >> 4;
-	v |= v >> 8;
-	v |= v >> 16;
-	return v - (v >> 1);
-}
-
-/*
- * Smallest power of 2 >= v, clamped to 2^31 so the result fits the __le32
- * overlay_bucket_count field.
- */
-static uint32_t next_power_of_2_u64(uint64_t v)
-{
-	uint32_t p = 1;
-
-	if (v == 0)
-		return 1;
-	while (p < v && p < (1u << 31))
-		p <<= 1;
-	return p;
-}
-
-static uint32_t calc_ilog2(uint32_t v)
-{
-	uint32_t r = 0;
-
-	while (v >>= 1)
-		r++;
-	return r;
-}
-
-static size_t calculate_pcache_region_size(uint32_t slot_count)
-{
-	uint64_t meta_size = ALIGN((uint64_t)slot_count * sizeof(struct daxfs_pcache_slot),
-				   block_size);
-	uint64_t data_size = (uint64_t)slot_count * block_size;
-
-	return block_size + meta_size + data_size;
-}
-
-static size_t calculate_overlay_region_size(uint32_t bucket_count, size_t pool_size)
-{
-	uint64_t bucket_array_size = ALIGN((uint64_t)bucket_count *
-					   sizeof(struct daxfs_overlay_bucket),
-					   block_size);
-	return block_size + bucket_array_size + pool_size;
-}
-
-static int write_overlay_region(void *overlay_mem, uint32_t bucket_count,
-				size_t pool_size, uint64_t next_ino_val)
-{
-	struct daxfs_overlay_header *hdr = overlay_mem;
-	uint64_t bucket_array_size = ALIGN((uint64_t)bucket_count *
-					   sizeof(struct daxfs_overlay_bucket),
-					   block_size);
-	size_t total = block_size + bucket_array_size + pool_size;
-
-	memset(overlay_mem, 0, total);
-
-	hdr->magic = htole32(DAXFS_OVERLAY_MAGIC);
-	hdr->version = htole32(DAXFS_OVERLAY_VERSION);
-	hdr->bucket_offset = htole64(block_size);
-	hdr->pool_offset = htole64(block_size + bucket_array_size);
-	hdr->pool_size = htole64(pool_size);
-	hdr->pool_alloc = htole64(0);
-	hdr->next_ino = htole64(next_ino_val);
-	hdr->free_inode = htole64(DAXFS_OVL_FREE_END);
-	hdr->free_data = htole64(DAXFS_OVL_FREE_END);
-	hdr->free_dirent = htole64(DAXFS_OVL_FREE_END);
-
-	return 0;
-}
-
-/* Signed ns since the epoch, kept within what 64 bits can hold */
-static uint64_t encode_time(const struct timespec *ts)
-{
-	const int64_t max_sec = INT64_MAX / 1000000000 - 1;
-	int64_t sec = ts->tv_sec;
-
-	if (sec > max_sec)
-		sec = max_sec;
-	if (sec < -max_sec)
-		sec = -max_sec;
-	return htole64(sec * 1000000000 + ts->tv_nsec);
-}
-
-/* One read() returns at most 2 GB */
-static int read_file(const char *path, char *buf, size_t size)
-{
-	size_t done = 0;
-	char extra;
-	ssize_t n;
-	int fd;
-
-	fd = open(path, O_RDONLY);
-	if (fd < 0) {
-		perror(path);
-		return -1;
-	}
-	while (done < size) {
-		n = read(fd, buf + done, size - done);
-
-		if (n <= 0) {
-			if (n < 0)
-				perror(path);
-			else
-				fprintf(stderr, "%s: short read (%zu/%zu bytes)\n",
-					path, done, size);
-			close(fd);
-			return -1;
-		}
-		done += n;
-	}
-
-	/*
-	 * Some virtual files (e.g. procfs) report st_size == 0 but still
-	 * return data on read().  A file may also have grown since stat().
-	 * The image layout is sized from st_size, so fail instead of
-	 * silently writing a truncated copy.  Read into a local variable:
-	 * buf has only room for size bytes.
-	 */
-	n = read(fd, &extra, 1);
-	if (n > 0) {
-		fprintf(stderr, "%s: more data than st_size (%zu bytes)\n",
-			path, size);
-		close(fd);
-		return -1;
-	}
-	if (n < 0) {
-		perror(path);
-		close(fd);
-		return -1;
-	}
-	close(fd);
-	return 0;
-}
-
-/*
- * Unified base image writer for both static and split modes.
- * No sub-header — inode table starts at offset 0 within the base region.
- * In split mode, regular file data is not written inline.
- */
-static int write_base_image(void *mem, size_t mem_size, const char *src_dir,
-			    bool split)
-{
-	struct file_entry *e, *child;
-	struct daxfs_base_inode *inodes;
-	uint64_t inode_offset = 0;
-
-	memset(mem, 0, mem_size);
-
-	inodes = mem + inode_offset;
-
-	for (e = files_head; e; e = e->next) {
-		struct daxfs_base_inode *di = &inodes[e->ino - 1];
-
-		di->ino = htole32(e->ino);
-		di->mode = htole32(e->st.st_mode);
-		di->uid = htole32(e->st.st_uid);
-		di->gid = htole32(e->st.st_gid);
-		di->nlink = htole32(e->st.st_nlink);
-		di->mtime = encode_time(&e->st.st_mtim);
-		di->ctime = encode_time(&e->st.st_ctim);
-
-		if (S_ISREG(e->st.st_mode)) {
-			di->size = htole64(e->st.st_size);
-			di->data_offset = htole64(e->data_offset);
-
-			if (!split && !e->is_hardlink) {
-				char fullpath[PATH_MAX * 2];
-
-				snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-				if (read_file(fullpath, mem + e->data_offset,
-					      e->st.st_size) < 0)
-					return -1;
-			}
-		} else if (S_ISLNK(e->st.st_mode)) {
-			char fullpath[PATH_MAX * 2];
-			ssize_t n;
-
-			di->size = htole64(e->st.st_size);
-			di->data_offset = htole64(e->data_offset);
-
-			snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-			n = readlink(fullpath, mem + e->data_offset, e->st.st_size);
-			if (n < 0)
-				perror(fullpath);
-			else
-				((char *)(mem + e->data_offset))[n] = '\0';
-		} else if (S_ISDIR(e->st.st_mode)) {
-			struct daxfs_dirent *dirents;
-			uint32_t dirent_idx = 0;
-
-			di->size = htole64((uint64_t)e->child_count * DAXFS_DIRENT_SIZE);
-			di->data_offset = htole64(e->data_offset);
-
-			if (e->child_count > 0) {
-				dirents = mem + e->data_offset;
-
-				for (child = files_head; child; child = child->next) {
-					if (child->parent_ino == e->ino) {
-						struct daxfs_dirent *de = &dirents[dirent_idx++];
-						size_t name_len = strlen(child->name);
-
-						de->ino = htole32(child->ino);
-						de->mode = htole32(child->st.st_mode);
-						de->name_len = htole16(name_len);
-						memcpy(de->name, child->name, name_len);
-					}
-				}
-			}
-		}
-	}
-
-	return 0;
-}
-
-static int write_backing_file(const char *backing_path, const char *src_dir)
-{
-	struct file_entry *e;
-	int fd;
-	void *mem;
-
-	fd = open(backing_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0) {
-		perror(backing_path);
+	if (room < used) {
+		fprintf(stderr, "Error: the directory has %llu files, more than -i/--inodes\n",
+			(unsigned long long)used);
 		return -1;
 	}
 
-	/*
-	 * Zero-length source files still have to be checked: procfs-like
-	 * files report st_size == 0 but return data on read().
-	 */
-	for (e = files_head; e; e = e->next) {
-		char fullpath[PATH_MAX * 2];
-
-		if (!S_ISREG(e->st.st_mode) || e->is_hardlink || e->st.st_size)
-			continue;
-		snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-		if (read_file(fullpath, NULL, 0) < 0) {
-			close(fd);
-			return -1;
-		}
+	/* One for each inode and name, and half of them stay free */
+	while (buckets < room * 4)
+		buckets *= 2;
+	if (buckets > 1ULL << 31) {
+		fprintf(stderr, "Error: too many inodes\n");
+		return -1;
 	}
 
-	/* The mount opens the file even if there is nothing to read */
-	if (backing_file_size == 0) {
-		printf("No regular file data to write to backing file\n");
-		close(fd);
+	l->buckets = buckets;
+	l->bucket_offset = sizeof(struct daxfs_super);
+	l->pool_offset = l->bucket_offset +
+			 buckets * sizeof(struct daxfs_bucket);
+	l->pool_size = room * (ALIGN(sizeof(struct daxfs_inode_entry), 8) +
+			       ALIGN(sizeof(struct daxfs_dirent_entry), 8)) +
+		       link_size;
+
+	if (!size) {
+		place(l, (cache + set_bytes - 1) / set_bytes);
 		return 0;
 	}
+	place(l, MIN_CACHE_SETS);
+	if (l->total > size) {
+		fprintf(stderr, "Error: %llu bytes are too small, this needs at least %llu\n",
+			(unsigned long long)size, (unsigned long long)l->total);
+		return -1;
+	}
+	sets = (size - l->pool_offset - l->pool_size) / set_bytes;
+	if (sets > UINT32_MAX)
+		sets = UINT32_MAX;
+	place(l, sets);
+	while (l->total > size)
+		place(l, l->sets - (l->total - size + set_bytes - 1) / set_bytes);
+	return 0;
+}
 
-	if (ftruncate(fd, backing_file_size) < 0) {
-		perror("ftruncate backing file");
-		close(fd);
+/*
+ * ============================================================================
+ * Writing the region
+ * ============================================================================
+ */
+
+static uint64_t pool_alloc(struct daxfs_super *super, size_t size)
+{
+	uint64_t off = le64toh(super->pool_alloc);
+
+	super->pool_alloc = htole64(off + ALIGN(size, 8));
+	return off;
+}
+
+static void *pool_ptr(struct daxfs_super *super, uint64_t ref)
+{
+	return (char *)super + le64toh(super->pool_offset) +
+	       DAXFS_REF_OFF(ref);
+}
+
+static void hash_insert(struct daxfs_super *super, uint64_t key, uint64_t ref)
+{
+	struct daxfs_bucket *buckets = (void *)((char *)super +
+					le64toh(super->bucket_offset));
+	uint32_t mask = le32toh(super->bucket_count) - 1;
+	uint32_t i = (uint32_t)daxfs_hash(key) & mask;
+	struct daxfs_dirent_entry *de;
+	uint64_t pos;
+
+	while (buckets[i].state_key &&
+	       buckets[i].state_key != htole64(DAXFS_BUCKET_MAKE(key)))
+		i = (i + 1) & mask;
+	buckets[i].state_key = htole64(DAXFS_BUCKET_MAKE(key));
+	if (!buckets[i].value) {
+		buckets[i].value = htole64(ref);
+		return;
+	}
+
+	/* Another name has the same key */
+	for (pos = le64toh(buckets[i].value); ; pos = le64toh(de->next)) {
+		de = pool_ptr(super, pos);
+		if (!de->next)
+			break;
+	}
+	de->next = htole64(ref);
+}
+
+static uint64_t encode_time(const struct timespec *ts)
+{
+	return htole64((uint64_t)ts->tv_sec * 1000000000ULL + ts->tv_nsec);
+}
+
+static uint64_t write_inode(struct daxfs_super *super, uint32_t i)
+{
+	struct inode *inode = &inodes[i];
+	uint64_t ref = DAXFS_REF_MAKE(pool_alloc(super,
+					sizeof(struct daxfs_inode_entry)));
+	struct daxfs_inode_entry *entry = pool_ptr(super, ref);
+
+	entry->type = htole32(DAXFS_KEY_INODE);
+	entry->mode = htole32(inode->st.st_mode);
+	entry->uid = htole32(inode->st.st_uid);
+	entry->gid = htole32(inode->st.st_gid);
+	entry->nlink = htole32(inode->nlink);
+	entry->flags = htole32(inode->nlink > 1 ? DAXFS_INODE_HARDLINK : 0);
+	entry->ino = htole64(i + 1);
+	entry->mtime = encode_time(&inode->st.st_mtim);
+	entry->ctime = encode_time(&inode->st.st_ctim);
+	entry->host_ino = htole64(inode->st.st_ino);
+	if (!S_ISDIR(inode->st.st_mode)) {
+		entry->size = htole64(inode->st.st_size);
+		entry->host_valid = entry->size;
+	}
+	if (inode->target) {
+		size_t cap = ALIGN(strlen(inode->target) + 1, 64);
+		uint64_t link = DAXFS_REF_MAKE(pool_alloc(super, cap));
+
+		strcpy(pool_ptr(super, link), inode->target);
+		entry->link = htole64(link);
+		entry->link_cap = htole64(cap);
+	}
+	hash_insert(super, DAXFS_KEY_MAKE(DAXFS_KEY_INODE, (uint64_t)i + 1),
+		    ref);
+	return ref;
+}
+
+static uint64_t write_name(struct daxfs_super *super, const struct name *name,
+			   struct daxfs_inode_entry *parent)
+{
+	uint64_t ref = DAXFS_REF_MAKE(pool_alloc(super,
+					sizeof(struct daxfs_dirent_entry)));
+	struct daxfs_dirent_entry *de = pool_ptr(super, ref);
+	uint64_t parent_ino = (uint64_t)name->parent + 1;
+	uint64_t ino = (uint64_t)name->child + 1;
+	size_t len = strlen(name->name);
+
+	de->type = htole32(DAXFS_KEY_DIRENT);
+	de->name_len = htole32(len);
+	de->parent_ino = htole64(parent_ino);
+	de->child = htole64(DAXFS_CHILD_MAKE(inodes[name->child].st.st_mode, 0,
+					     ino));
+	de->host = htole64(ino);
+	memcpy(de->name, name->name, len);
+	de->dir_next = parent->children;
+	parent->children = htole64(ref);
+	hash_insert(super, daxfs_dirent_key(parent_ino, name->name, len), ref);
+	return ref;
+}
+
+static int write_region(void *mem, const struct layout *l)
+{
+	struct daxfs_super *super = mem;
+	uint64_t *refs = calloc(inode_count, sizeof(*refs));
+	uint64_t fsid;
+	uint32_t i;
+
+	if (!refs || getrandom(&fsid, sizeof(fsid), 0) != sizeof(fsid)) {
+		perror("mkdaxfs");
+		free(refs);
 		return -1;
 	}
 
-	mem = mmap(NULL, backing_file_size, PROT_READ | PROT_WRITE,
-		   MAP_SHARED, fd, 0);
-	close(fd);
+	/* The cache has no pages yet, so its data can stay as it is */
+	memset(mem, 0, l->data_offset);
 
-	if (mem == MAP_FAILED) {
-		perror("mmap backing file");
-		return -1;
-	}
+	super->version = htole32(DAXFS_VERSION);
+	super->block_size = htole32(page_size);
+	super->participant_count = htole32(l->participants);
+	super->total_size = htole64(l->total);
+	super->fsid = htole64(fsid);
+	super->bucket_offset = htole64(l->bucket_offset);
+	super->pool_offset = htole64(l->pool_offset);
+	super->pool_size = htole64(l->pool_size);
+	super->set_offset = htole64(l->set_offset);
+	super->pin_offset = htole64(l->pin_offset);
+	super->fill_offset = htole64(l->fill_offset);
+	super->data_offset = htole64(l->data_offset);
+	super->bucket_count = htole32(l->buckets);
+	super->set_count = htole32(l->sets);
+	super->next_ino = htole64((uint64_t)inode_count + 1);
+	/* A mount of an earlier region here must not find its id again */
+	super->id_count = htole64(time(NULL));
 
-	memset(mem, 0, backing_file_size);
+	for (i = 0; i < inode_count; i++)
+		refs[i] = write_inode(super, i);
+	for (i = 0; i < name_count; i++) {
+		struct daxfs_inode_entry *parent, *child;
+		uint64_t ref;
 
-	for (e = files_head; e; e = e->next) {
-		if (S_ISREG(e->st.st_mode) && !e->is_hardlink && e->st.st_size > 0) {
-			char fullpath[PATH_MAX * 2];
-
-			snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
-			if (read_file(fullpath, (char *)mem + e->data_offset,
-				      e->st.st_size) < 0) {
-				munmap(mem, backing_file_size);
-				return -1;
-			}
+		parent = pool_ptr(super, refs[names[i].parent]);
+		child = pool_ptr(super, refs[names[i].child]);
+		ref = write_name(super, &names[i], parent);
+		if (inodes[names[i].child].first_name == i) {
+			child->name = htole64(ref);
+			child->host_name = htole64(ref);
 		}
 	}
+	free(refs);
 
-	munmap(mem, backing_file_size);
+	__atomic_store_n(&super->magic, htole32(DAXFS_SUPER_MAGIC),
+			 __ATOMIC_RELEASE);
 	return 0;
 }
 
 /*
- * Write pcache region — header + zero-initialized slots + data area.
- * The runtime fill kthread handles population on demand.
+ * ============================================================================
+ * Mount
+ * ============================================================================
  */
-static int write_pcache_region(void *pcache_mem, uint32_t slot_count)
-{
-	struct daxfs_pcache_header *hdr = pcache_mem;
-	uint64_t meta_size = ALIGN((uint64_t)slot_count * sizeof(struct daxfs_pcache_slot),
-				   block_size);
-	uint64_t slot_meta_offset = block_size;
-	uint64_t slot_data_offset = block_size + meta_size;
-	size_t total = slot_data_offset + (uint64_t)slot_count * block_size;
-
-	memset(pcache_mem, 0, total);
-
-	hdr->magic = htole32(DAXFS_PCACHE_MAGIC);
-	hdr->version = htole32(DAXFS_PCACHE_VERSION);
-	hdr->slot_meta_offset = htole64(slot_meta_offset);
-	hdr->slot_data_offset = htole64(slot_data_offset);
-	hdr->evict_hand = htole32(0);
-	hdr->pending_count = htole32(0);
-
-	return 0;
-}
-
-/*
- * Fill superblock fields common to all modes.
- */
-static void fill_super_common(struct daxfs_super *super, uint64_t total_size)
-{
-	super->magic = htole32(DAXFS_SUPER_MAGIC);
-	super->version = htole32(DAXFS_VERSION);
-	super->block_size = htole32(block_size);  /* Native page size */
-	super->total_size = htole64(total_size);
-}
-
-/*
- * Fill superblock base image fields.
- */
-static void fill_super_base(struct daxfs_super *super, uint64_t base_offset,
-			    uint64_t base_size)
-{
-	uint64_t inode_offset = 0;
-	uint64_t data_offset = ALIGN(inode_offset + file_count * DAXFS_INODE_SIZE,
-				     block_size);
-
-	super->base_offset = htole64(base_offset);
-	super->base_size = htole64(base_size);
-	super->inode_offset = htole64(inode_offset);
-	super->inode_count = htole32(file_count);
-	super->root_inode = htole32(DAXFS_ROOT_INO);
-	super->data_offset = htole64(data_offset);
-}
-
-/*
- * Write split-mode daxfs image to DAX memory.
- * Layout: [Superblock] [Base Image (no sub-header)] [Overlay] [PCache]
- */
-static int write_split_image(void *mem, size_t mem_size, const char *src_dir,
-			     size_t base_size, uint32_t overlay_buckets,
-			     size_t overlay_pool_size, uint32_t pcache_slots)
-{
-	struct daxfs_super *super = mem;
-	uint64_t base_offset = block_size;
-	uint64_t overlay_offset = ALIGN(base_offset + base_size, block_size);
-	size_t overlay_region_size = calculate_overlay_region_size(overlay_buckets,
-								  overlay_pool_size);
-	uint64_t pcache_offset = ALIGN(overlay_offset + overlay_region_size,
-				       block_size);
-	size_t pcache_region_size = calculate_pcache_region_size(pcache_slots);
-	uint64_t total = pcache_offset + pcache_region_size;
-
-	if (total > mem_size) {
-		fprintf(stderr, "Error: split image too large for allocated space "
-			"(%llu > %zu)\n", (unsigned long long)total, mem_size);
-		return -1;
-	}
-
-	memset(mem, 0, mem_size);
-
-	/* Write superblock */
-	fill_super_common(super, total);
-	fill_super_base(super, base_offset, base_size);
-
-	super->overlay_offset = htole64(overlay_offset);
-	super->overlay_size = htole64(overlay_region_size);
-	super->overlay_bucket_count = htole32(overlay_buckets);
-	super->overlay_bucket_shift = htole32(calc_ilog2(overlay_buckets));
-
-	super->pcache_offset = htole64(pcache_offset);
-	super->pcache_size = htole64(pcache_region_size);
-	super->pcache_slot_count = htole32(pcache_slots);
-	super->pcache_hash_shift = htole32(calc_ilog2(pcache_slots));
-
-	/* Write base image (no sub-header) */
-	if (write_base_image(mem + base_offset, base_size, src_dir, true) < 0)
-		return -1;
-
-	/* Write overlay region */
-	write_overlay_region(mem + overlay_offset, overlay_buckets,
-			     overlay_pool_size, file_count + 1);
-
-	/* Write pcache region */
-	write_pcache_region(mem + pcache_offset, pcache_slots);
-
-	printf("Image layout (split mode):\n");
-	printf("  Superblock:    0x%x - 0x%x\n", 0, block_size);
-	printf("  Base image:    0x%lx - 0x%lx (%zu bytes, metadata only)\n",
-	       (unsigned long)base_offset,
-	       (unsigned long)(base_offset + base_size),
-	       base_size);
-	printf("  Overlay:       0x%lx - 0x%lx (%zu bytes, %u buckets, %zu pool)\n",
-	       (unsigned long)overlay_offset,
-	       (unsigned long)(overlay_offset + overlay_region_size),
-	       overlay_region_size, overlay_buckets, overlay_pool_size);
-	printf("  Page cache:    0x%lx - 0x%lx (%zu bytes, %u slots)\n",
-	       (unsigned long)pcache_offset,
-	       (unsigned long)(pcache_offset + pcache_region_size),
-	       pcache_region_size, pcache_slots);
-
-	return 0;
-}
-
-static size_t calculate_split_dax_size(size_t base_size, uint32_t overlay_buckets,
-				       size_t overlay_pool_size,
-				       uint32_t pcache_slots)
-{
-	uint64_t base_offset = block_size;
-	uint64_t overlay_offset = ALIGN(base_offset + base_size, block_size);
-	size_t overlay_region_size = calculate_overlay_region_size(overlay_buckets,
-								  overlay_pool_size);
-	uint64_t pcache_offset = ALIGN(overlay_offset + overlay_region_size,
-				       block_size);
-	size_t pcache_region_size = calculate_pcache_region_size(pcache_slots);
-
-	return pcache_offset + pcache_region_size;
-}
-
-/*
- * Write empty daxfs image (no base image, overlay + optional pcache).
- * Layout: [Superblock] [Overlay] [PCache (optional)]
- */
-static int write_empty_image(void *mem, size_t mem_size,
-			     uint32_t overlay_buckets, size_t overlay_pool_size,
-			     uint32_t pcache_slots)
-{
-	struct daxfs_super *super = mem;
-	uint64_t overlay_offset = block_size;
-	size_t overlay_region_size = calculate_overlay_region_size(overlay_buckets,
-								  overlay_pool_size);
-	uint64_t pcache_offset = 0;
-	size_t pcache_region_size = 0;
-	uint64_t total;
-
-	if (pcache_slots) {
-		pcache_offset = ALIGN(overlay_offset + overlay_region_size,
-				      block_size);
-		pcache_region_size = calculate_pcache_region_size(pcache_slots);
-		total = pcache_offset + pcache_region_size;
-	} else {
-		total = overlay_offset + overlay_region_size;
-	}
-
-	if (total > mem_size) {
-		fprintf(stderr, "Error: empty image too large for allocated space "
-			"(%llu > %zu)\n", (unsigned long long)total, mem_size);
-		return -1;
-	}
-
-	memset(mem, 0, mem_size);
-
-	/* Write superblock */
-	fill_super_common(super, total);
-
-	/* No base image */
-	super->base_offset = htole64(0);
-	super->base_size = htole64(0);
-
-	super->overlay_offset = htole64(overlay_offset);
-	super->overlay_size = htole64(overlay_region_size);
-	super->overlay_bucket_count = htole32(overlay_buckets);
-	super->overlay_bucket_shift = htole32(calc_ilog2(overlay_buckets));
-
-	if (pcache_slots) {
-		super->pcache_offset = htole64(pcache_offset);
-		super->pcache_size = htole64(pcache_region_size);
-		super->pcache_slot_count = htole32(pcache_slots);
-		super->pcache_hash_shift = htole32(calc_ilog2(pcache_slots));
-	}
-
-	/* Write overlay (next_ino starts at 2: root=1 is reserved) */
-	write_overlay_region(mem + overlay_offset, overlay_buckets,
-			     overlay_pool_size, DAXFS_ROOT_INO + 1);
-
-	/*
-	 * Create root directory inode in the overlay so daxfs_iget(ROOT_INO)
-	 * can find it during mount (there's no base image in empty mode).
-	 */
-	{
-		struct daxfs_overlay_header *ohdr = mem + overlay_offset;
-		uint64_t bucket_array_size = ALIGN(
-			(uint64_t)overlay_buckets *
-			sizeof(struct daxfs_overlay_bucket),
-			block_size);
-		void *pool_base = mem + overlay_offset +
-			block_size + bucket_array_size;
-		struct daxfs_ovl_inode_entry *ie;
-		struct daxfs_overlay_bucket *buckets;
-		struct timespec now;
-		uint64_t key, pool_off;
-		uint32_t idx;
-
-		/* Bump-allocate inode entry from pool */
-		pool_off = 0;
-		ie = pool_base + pool_off;
-		ie->type = htole32(DAXFS_OVL_INODE);
-		ie->mode = htole32(S_IFDIR | 0755);
-		ie->uid = htole32(0);
-		ie->gid = htole32(0);
-		ie->size = htole64(0);
-		ie->nlink = htole32(2);
-		ie->flags = 0;
-		clock_gettime(CLOCK_REALTIME, &now);
-		ie->mtime = encode_time(&now);
-		ie->ctime = ie->mtime;
-		ohdr->pool_alloc = htole64(
-			ALIGN(sizeof(struct daxfs_ovl_inode_entry), 8));
-
-		/* Insert into hash table */
-		key = DAXFS_OVL_KEY_INODE(DAXFS_ROOT_INO);
-		buckets = mem + overlay_offset + block_size;
-		idx = (uint32_t)(daxfs_ovl_hash(key) &
-				 (overlay_buckets - 1));
-		buckets[idx].state_key = htole64(DAXFS_OVL_MAKE(
-			DAXFS_OVL_USED, key));
-		buckets[idx].value = htole64(DAXFS_OVL_VALUE_MAKE(pool_off));
-	}
-
-	if (pcache_slots)
-		write_pcache_region(mem + pcache_offset, pcache_slots);
-
-	printf("Image layout (empty mode):\n");
-	printf("  Superblock:    0x%x - 0x%x\n", 0, block_size);
-	printf("  Overlay:       0x%lx - 0x%lx (%zu bytes, %u buckets, %zu pool)\n",
-	       (unsigned long)overlay_offset,
-	       (unsigned long)(overlay_offset + overlay_region_size),
-	       overlay_region_size, overlay_buckets, overlay_pool_size);
-	if (pcache_slots)
-		printf("  Page cache:    0x%lx - 0x%lx (%zu bytes, %u slots)\n",
-		       (unsigned long)pcache_offset,
-		       (unsigned long)(pcache_offset + pcache_region_size),
-		       pcache_region_size, pcache_slots);
-
-	return 0;
-}
-
-static size_t calculate_empty_size(uint32_t overlay_buckets,
-				   size_t overlay_pool_size,
-				   uint32_t pcache_slots)
-{
-	uint64_t overlay_offset = block_size;
-	size_t overlay_region_size = calculate_overlay_region_size(overlay_buckets,
-								  overlay_pool_size);
-
-	if (pcache_slots) {
-		uint64_t pcache_offset = ALIGN(overlay_offset + overlay_region_size,
-					       block_size);
-		return pcache_offset + calculate_pcache_region_size(pcache_slots);
-	}
-
-	return overlay_offset + overlay_region_size;
-}
 
 /* New mount API constants (may not be in older headers) */
 #ifndef FSCONFIG_SET_STRING
@@ -962,14 +562,8 @@ static size_t calculate_empty_size(uint32_t overlay_buckets,
 #ifndef FSCONFIG_CMD_CREATE
 #define FSCONFIG_CMD_CREATE	6
 #endif
-#ifndef FSCONFIG_SET_FLAG
-#define FSCONFIG_SET_FLAG	0
-#endif
 #ifndef MOVE_MOUNT_F_EMPTY_PATH
 #define MOVE_MOUNT_F_EMPTY_PATH	0x00000004
-#endif
-#ifndef MOUNT_ATTR_RDONLY
-#define MOUNT_ATTR_RDONLY	0x00000001
 #endif
 
 static inline int sys_fsopen(const char *fstype, unsigned int flags)
@@ -996,90 +590,11 @@ static inline int sys_move_mount(int from_dfd, const char *from_path,
 		       to_dfd, to_path, flags);
 }
 
-static int mount_daxfs_dmabuf(int dmabuf_fd, const char *mountpoint,
-			      bool writable, bool validate,
-			      const char *backing_path,
-			      const char *export_path)
+/* Mount a dma-buf, or memory at @phys if there is none */
+static int mount_region(int dmabuf_fd, unsigned long long phys, size_t size,
+			const char *src_dir, const char *mountpoint)
 {
-	int fs_fd, mnt_fd;
-
-	fs_fd = sys_fsopen("daxfs", 0);
-	if (fs_fd < 0) {
-		perror("fsopen(daxfs)");
-		return -1;
-	}
-
-	if (sys_fsconfig(fs_fd, FSCONFIG_SET_FD, "dmabuf", NULL, dmabuf_fd) < 0) {
-		perror("fsconfig(FSCONFIG_SET_FD, dmabuf)");
-		close(fs_fd);
-		return -1;
-	}
-
-	if (backing_path) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "backing",
-				 backing_path, 0) < 0) {
-			perror("fsconfig(FSCONFIG_SET_STRING, backing)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (export_path) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "export",
-				 export_path, 0) < 0) {
-			perror("fsconfig(FSCONFIG_SET_STRING, export)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (mem_model_opt) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "mem_model",
-				 mem_model_opt, 0) < 0) {
-			perror("fsconfig(mem_model)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (validate) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_FLAG, "validate", NULL, 0) < 0) {
-			perror("fsconfig(FSCONFIG_SET_FLAG, validate)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (sys_fsconfig(fs_fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) < 0) {
-		perror("fsconfig(FSCONFIG_CMD_CREATE)");
-		close(fs_fd);
-		return -1;
-	}
-
-	mnt_fd = sys_fsmount(fs_fd, 0, writable ? 0 : MOUNT_ATTR_RDONLY);
-	if (mnt_fd < 0) {
-		perror("fsmount");
-		close(fs_fd);
-		return -1;
-	}
-	close(fs_fd);
-
-	if (sys_move_mount(mnt_fd, "", AT_FDCWD, mountpoint,
-			   MOVE_MOUNT_F_EMPTY_PATH) < 0) {
-		perror("move_mount");
-		close(mnt_fd);
-		return -1;
-	}
-	close(mnt_fd);
-
-	return 0;
-}
-
-static int mount_daxfs_phys(unsigned long long phys_addr, size_t size,
-			    const char *mountpoint, bool writable, bool validate,
-			    const char *backing_path, const char *export_path)
-{
-	int fs_fd, mnt_fd;
+	int fs_fd, mnt_fd, ret;
 	char buf[64];
 
 	fs_fd = sys_fsopen("daxfs", 0);
@@ -1088,79 +603,47 @@ static int mount_daxfs_phys(unsigned long long phys_addr, size_t size,
 		return -1;
 	}
 
-	snprintf(buf, sizeof(buf), "0x%llx", phys_addr);
-	if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "phys", buf, 0) < 0) {
-		perror("fsconfig(phys)");
+	if (dmabuf_fd >= 0) {
+		ret = sys_fsconfig(fs_fd, FSCONFIG_SET_FD, "dmabuf", NULL,
+				   dmabuf_fd);
+	} else {
+		snprintf(buf, sizeof(buf), "0x%llx", phys);
+		ret = sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "phys", buf, 0);
+		snprintf(buf, sizeof(buf), "%zu", size);
+		if (!ret)
+			ret = sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "size",
+					   buf, 0);
+	}
+	if (!ret)
+		ret = sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "export",
+				   src_dir, 0);
+	if (!ret)
+		ret = sys_fsconfig(fs_fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
+	if (ret < 0) {
+		perror("fsconfig");
 		close(fs_fd);
 		return -1;
 	}
 
-	snprintf(buf, sizeof(buf), "%zu", size);
-	if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "size", buf, 0) < 0) {
-		perror("fsconfig(size)");
-		close(fs_fd);
-		return -1;
-	}
-
-	if (backing_path) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "backing",
-				 backing_path, 0) < 0) {
-			perror("fsconfig(backing)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (export_path) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "export",
-				 export_path, 0) < 0) {
-			perror("fsconfig(export)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (mem_model_opt) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "mem_model",
-				 mem_model_opt, 0) < 0) {
-			perror("fsconfig(mem_model)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (validate) {
-		if (sys_fsconfig(fs_fd, FSCONFIG_SET_FLAG, "validate", NULL, 0) < 0) {
-			perror("fsconfig(validate)");
-			close(fs_fd);
-			return -1;
-		}
-	}
-
-	if (sys_fsconfig(fs_fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) < 0) {
-		perror("fsconfig(FSCONFIG_CMD_CREATE)");
-		close(fs_fd);
-		return -1;
-	}
-
-	mnt_fd = sys_fsmount(fs_fd, 0, writable ? 0 : MOUNT_ATTR_RDONLY);
+	mnt_fd = sys_fsmount(fs_fd, 0, 0);
+	close(fs_fd);
 	if (mnt_fd < 0) {
 		perror("fsmount");
-		close(fs_fd);
 		return -1;
 	}
-	close(fs_fd);
-
-	if (sys_move_mount(mnt_fd, "", AT_FDCWD, mountpoint,
-			   MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+	ret = sys_move_mount(mnt_fd, "", AT_FDCWD, mountpoint,
+			     MOVE_MOUNT_F_EMPTY_PATH);
+	if (ret < 0)
 		perror("move_mount");
-		close(mnt_fd);
-		return -1;
-	}
 	close(mnt_fd);
-
-	return 0;
+	return ret;
 }
+
+/*
+ * ============================================================================
+ * Memory
+ * ============================================================================
+ */
 
 /*
  * Read physical address and size of a Device-DAX device from sysfs.
@@ -1206,711 +689,258 @@ static int dax_device_info(const char *dev_path, unsigned long long *phys_out,
 	return 0;
 }
 
-static size_t calculate_static_size(size_t base_size, uint32_t overlay_buckets,
-				    size_t overlay_pool_size)
+static void *map_heap(const char *path, size_t size, int *dmabuf_fd)
 {
-	size_t end = block_size + base_size;
+	struct dma_heap_allocation_data alloc = {
+		.len = size,
+		.fd_flags = O_RDWR | O_CLOEXEC,
+	};
+	int fd = open(path, O_RDWR);
 
-	if (!overlay_pool_size)
-		return end;
-	return ALIGN(end, block_size) +
-	       calculate_overlay_region_size(overlay_buckets,
-					     overlay_pool_size);
+	if (fd < 0) {
+		perror(path);
+		return MAP_FAILED;
+	}
+	if (ioctl(fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
+		perror("DMA_HEAP_IOCTL_ALLOC");
+		close(fd);
+		return MAP_FAILED;
+	}
+	close(fd);
+	*dmabuf_fd = alloc.fd;
+	printf("Allocated %zu bytes from %s\n", size, path);
+	return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, alloc.fd,
+		    0);
 }
 
 /*
- * Write daxfs image with embedded file data, read-only without an overlay
- * Layout: [Superblock (4KB)] [Base Image (no sub-header)] [Overlay (optional)]
+ * @path is a Device-DAX device, or an allocator like /dev/lazy_cma. With an
+ * address in @phys, it is anything that maps physical memory, like /dev/mem.
  */
-static int write_static_image(void *mem, size_t mem_size, const char *src_dir,
-			      size_t base_size, uint32_t overlay_buckets,
-			      size_t overlay_pool_size)
+static void *map_dax(const char *path, size_t size, unsigned long long *phys)
 {
-	struct daxfs_super *super = mem;
-	uint64_t base_offset = block_size;
-	uint64_t overlay_offset = ALIGN(base_offset + base_size, block_size);
-	size_t total = calculate_static_size(base_size, overlay_buckets,
-					     overlay_pool_size);
+	size_t dax_size = 0;
+	off_t offset = 0;
+	void *mem;
+	int fd;
 
-	if (total > mem_size) {
-		fprintf(stderr, "Error: image too large for allocated space\n");
-		return -1;
+	fd = open(path, O_RDWR | O_SYNC);
+	if (fd < 0) {
+		perror(path);
+		return MAP_FAILED;
 	}
 
-	memset(mem, 0, mem_size);
+	if (!dax_device_info(path, phys, &dax_size)) {
+		printf("DAX device %s: phys=0x%llx size=%zu\n", path, *phys,
+		       dax_size);
+		if (size > dax_size) {
+			fprintf(stderr, "Error: %zu bytes are needed, the device has %zu\n",
+				size, dax_size);
+			close(fd);
+			return MAP_FAILED;
+		}
+	} else {
+		if (!*phys) {
+			struct lazy_cma_allocation_data alloc = {
+				.len = size, .node = -1, .name = "daxfs",
+			};
 
-	/* Write superblock */
-	fill_super_common(super, total);
-	fill_super_base(super, base_offset, base_size);
-
-	/* Write embedded base image (no sub-header) */
-	if (write_base_image(mem + base_offset, base_size, src_dir, false) < 0)
-		return -1;
-
-	if (overlay_pool_size) {
-		super->overlay_offset = htole64(overlay_offset);
-		super->overlay_size = htole64(total - overlay_offset);
-		super->overlay_bucket_count = htole32(overlay_buckets);
-		super->overlay_bucket_shift = htole32(calc_ilog2(overlay_buckets));
-		write_overlay_region(mem + overlay_offset, overlay_buckets,
-				     overlay_pool_size, file_count + 1);
+			if (ioctl(fd, LAZY_CMA_IOCTL_ALLOC, &alloc) < 0) {
+				perror("LAZY_CMA_IOCTL_ALLOC");
+				close(fd);
+				return MAP_FAILED;
+			}
+			*phys = alloc.phys_addr;
+			printf("Allocated %zu bytes from %s at phys=0x%llx\n",
+			       size, path, *phys);
+		}
+		offset = *phys;
 	}
 
-	printf("Image layout (static):\n");
-	printf("  Superblock:    0x%x - 0x%x\n", 0, block_size);
-	printf("  Base image:    0x%lx - 0x%lx (%zu bytes)\n",
-	       (unsigned long)base_offset,
-	       (unsigned long)(base_offset + base_size),
-	       base_size);
-	if (overlay_pool_size)
-		printf("  Overlay:       0x%lx - 0x%lx (%zu bytes, %u buckets, %zu pool)\n",
-		       (unsigned long)overlay_offset, (unsigned long)total,
-		       total - overlay_offset, overlay_buckets,
-		       overlay_pool_size);
-
-	return 0;
+	mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
+	close(fd);
+	return mem;
 }
 
 static void print_version(void)
 {
 	printf("mkdaxfs (daxfs) %s\n", DAXFS_RELEASE_STRING);
-	printf("on-disk format: super v%d, overlay v%d, pcache v%d\n",
-	       DAXFS_VERSION, DAXFS_OVERLAY_VERSION, DAXFS_PCACHE_VERSION);
+	printf("region format: v%d\n", DAXFS_VERSION);
 }
 
 static void print_usage(const char *prog)
 {
-	fprintf(stderr, "Usage: %s [OPTIONS]\n", prog);
+	fprintf(stderr, "Usage: %s -d DIR (-H HEAP | -D DEVICE) [OPTIONS]\n", prog);
+	fprintf(stderr, "\nCreate a daxfs region in front of a directory. Changes are written back to it.\n");
 	fprintf(stderr, "\nOptions:\n");
-	fprintf(stderr, "  -d, --directory DIR    Source directory\n");
-	fprintf(stderr, "  -o, --output FILE      Output file (backing file in split mode)\n");
-	fprintf(stderr, "  -H, --heap PATH        Allocate from DMA heap (e.g., /dev/dma_heap/multikernel)\n");
-	fprintf(stderr, "  -m, --mountpoint DIR   Mount after creating (required with -H)\n");
-	fprintf(stderr, "  -D, --dax PATH         Use device for DAX storage (e.g., /dev/dax0.0, /dev/lazy_cma)\n");
-	fprintf(stderr, "  -p, --phys ADDR        Use pre-existing physical address (skip auto-detection/allocation)\n");
-	fprintf(stderr, "  -s, --size SIZE        Override allocation size (default: auto-calculated)\n");
-	fprintf(stderr, "  -V, --validate         Validate image on mount\n");
-	fprintf(stderr, "  -C, --pcache-slots N   Page cache slot count (power of 2)\n");
-	fprintf(stderr, "  -O, --overlay SIZE     Overlay pool size (enables writes, default 64M in split/empty)\n");
-	fprintf(stderr, "  -B, --buckets N        Overlay bucket count (power of 2, default 65536)\n");
-	fprintf(stderr, "  -E, --empty            Empty mode (no base image, overlay + pcache only)\n");
-	fprintf(stderr, "  -X, --export           Export mode (metadata+overlay+pcache in DAX, files from source dir)\n");
-	fprintf(stderr, "  -M, --mem-model MODEL  Coherence backend at mount: coherent (default) or cxl3\n");
+	fprintf(stderr, "  -d, --directory DIR    The directory. Only access it through daxfs from now on\n");
+	fprintf(stderr, "  -H, --heap PATH        Allocate from a DMA heap (e.g., /dev/dma_heap/system), needs -m\n");
+	fprintf(stderr, "  -D, --dax PATH         Use a device (e.g., /dev/dax0.0, /dev/lazy_cma)\n");
+	fprintf(stderr, "  -p, --phys ADDR        Use memory at this address, with -D /dev/mem\n");
+	fprintf(stderr, "  -s, --size SIZE        Size of the region (default: enough to cache all files)\n");
+	fprintf(stderr, "  -m, --mountpoint DIR   Mount it there, and do the disk I/O from this mount\n");
+	fprintf(stderr, "  -i, --inodes N         Room for this many files and names (default: one per 8 KB)\n");
+	fprintf(stderr, "  -n, --participants N   How many mounts can share the region (default: %d, at most %d)\n",
+		DAXFS_DEFAULT_PARTICIPANTS, DAXFS_MAX_PARTICIPANTS);
+	fprintf(stderr, "  -v, --version          Show the version\n");
 	fprintf(stderr, "  -h, --help             Show this help\n");
-	fprintf(stderr, "\nBy default, creates a static read-only image.\n");
-	fprintf(stderr, "Use -O/--overlay to add a writable overlay region.\n");
-	fprintf(stderr, "\nSplit mode: when both -H/-D AND -o are given, metadata+overlay+cache go to DAX\n");
-	fprintf(stderr, "and file data goes to the backing file (-o). Overlay is auto-enabled.\n");
-	fprintf(stderr, "\nEmpty mode: creates a writable filesystem with no base image.\n");
 	fprintf(stderr, "\nExamples:\n");
-	fprintf(stderr, "  %s -d /path/to/rootfs -o image.daxfs\n", prog);
-	fprintf(stderr, "  %s -d /path/to/rootfs -H /dev/dma_heap/system -m /mnt\n", prog);
-	fprintf(stderr, "  %s -d /path/to/rootfs -H /dev/dma_heap/mk -m /mnt -o /data/rootfs.img\n", prog);
-	fprintf(stderr, "  %s --empty -H /dev/dma_heap/mk -m /mnt -s 256M\n", prog);
-	fprintf(stderr, "  %s -d /path/to/rootfs -D /dev/dax0.0 -m /mnt\n", prog);
-	fprintf(stderr, "  %s -d /path/to/rootfs -D /dev/lazy_cma -m /mnt -s 256M\n", prog);
-	fprintf(stderr, "  %s -d /path/to/rootfs -D /dev/mem -p 0x100000000 -s 256M\n", prog);
+	fprintf(stderr, "  %s -d /srv/data -H /dev/dma_heap/system -m /mnt\n", prog);
+	fprintf(stderr, "  %s -d /srv/data -D /dev/dax0.0 -m /mnt\n", prog);
+	fprintf(stderr, "  %s -d /srv/data -D /dev/mem -p 0x100000000 -s 1G\n", prog);
+}
+
+/* Returns 0 for anything that is not a positive number with K, M, G or T */
+static uint64_t parse_size(const char *arg)
+{
+	char *end;
+	uint64_t n = strtoull(arg, &end, 0);
+	int shift = 0;
+
+	switch (*end) {
+	case 'T': case 't':
+		shift += 10;
+		/* fall through */
+	case 'G': case 'g':
+		shift += 10;
+		/* fall through */
+	case 'M': case 'm':
+		shift += 10;
+		/* fall through */
+	case 'K': case 'k':
+		shift += 10;
+		end++;
+	}
+	if (*arg == '-' || *end || n > UINT64_MAX >> shift)
+		return 0;
+	return n << shift;
 }
 
 int main(int argc, char *argv[])
 {
-	static struct option long_options[] = {
+	static const struct option long_options[] = {
 		{"directory", required_argument, 0, 'd'},
-		{"output", required_argument, 0, 'o'},
 		{"heap", required_argument, 0, 'H'},
 		{"dax", required_argument, 0, 'D'},
-		{"mountpoint", required_argument, 0, 'm'},
 		{"phys", required_argument, 0, 'p'},
 		{"size", required_argument, 0, 's'},
-		{"validate", no_argument, 0, 'V'},
-		{"pcache-slots", required_argument, 0, 'C'},
-		{"overlay", required_argument, 0, 'O'},
-		{"buckets", required_argument, 0, 'B'},
-		{"empty", no_argument, 0, 'E'},
-		{"export", no_argument, 0, 'X'},
-		{"mem-model", required_argument, 0, 'M'},
-		{"help", no_argument, 0, 'h'},
+		{"mountpoint", required_argument, 0, 'm'},
+		{"inodes", required_argument, 0, 'i'},
+		{"participants", required_argument, 0, 'n'},
 		{"version", no_argument, 0, 'v'},
+		{"help", no_argument, 0, 'h'},
 		{0, 0, 0, 0}
 	};
-
-	char *src_dir = NULL;
-	char *output_file = NULL;
-	char *heap_path = NULL;
-	char *dax_path = NULL;
+	struct layout l = { .participants = DAXFS_DEFAULT_PARTICIPANTS };
+	char *src_dir = NULL, *heap_path = NULL, *dax_path = NULL;
 	char *mountpoint = NULL;
-	unsigned long long phys_addr = 0;
-	size_t max_size = 0;
-	int dmabuf_fd = -1;
-	void *mem = NULL;
-	size_t total_size;
-	size_t base_size = 0;
-	int opt;
-	int ret = 1;
-	bool validate = false;
-	bool empty_mode = false;
-	bool export_mode = false;
-	bool split_mode = false;
-	bool has_overlay = false;
-	uint32_t pcache_slots = 0;
-	size_t overlay_pool_size = 0;
-	uint32_t overlay_buckets = 0;
+	unsigned long long phys = 0;
+	uint64_t size = 0, room = 0;
+	int dmabuf_fd = -1, opt;
+	void *mem;
 
-	/* Set block_size to native page size */
-	{
-		long ps = sysconf(_SC_PAGESIZE);
+	page_size = sysconf(_SC_PAGESIZE);
 
-		if (ps <= 0) {
-			fprintf(stderr, "Warning: sysconf(_SC_PAGESIZE) failed, "
-				"defaulting to %u\n", DAXFS_MIN_BLOCK_SIZE);
-			ps = DAXFS_MIN_BLOCK_SIZE;
-		}
-		block_size = (uint32_t)ps;
-		if (block_size < DAXFS_MIN_BLOCK_SIZE)
-			block_size = DAXFS_MIN_BLOCK_SIZE;
-	}
-
-	while ((opt = getopt_long(argc, argv, "d:o:H:D:m:p:s:C:O:B:M:EXVh", long_options, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "d:H:D:p:s:m:i:n:vh",
+				  long_options, NULL)) != -1) {
 		switch (opt) {
 		case 'd':
-			src_dir = optarg;
-			break;
-		case 'o':
-			output_file = optarg;
-			break;
-		case 'D':
-			dax_path = optarg;
+			src_dir = realpath(optarg, NULL);
+			if (!src_dir) {
+				perror(optarg);
+				return 1;
+			}
 			break;
 		case 'H':
 			heap_path = optarg;
 			break;
+		case 'D':
+			dax_path = optarg;
+			break;
+		case 'p':
+			phys = strtoull(optarg, NULL, 0);
+			break;
+		case 's':
+			size = parse_size(optarg);
+			if (!size) {
+				fprintf(stderr, "Error: bad size '%s'\n", optarg);
+				return 1;
+			}
+			break;
 		case 'm':
 			mountpoint = optarg;
 			break;
-		case 'p':
-			phys_addr = strtoull(optarg, NULL, 0);
+		case 'i':
+			room = parse_size(optarg);
+			if (!room || room > DAXFS_MAX_INO) {
+				fprintf(stderr, "Error: bad number of inodes '%s'\n",
+					optarg);
+				return 1;
+			}
 			break;
-		case 's':
-			max_size = strtoull(optarg, NULL, 0);
-			if (strchr(optarg, 'M') || strchr(optarg, 'm'))
-				max_size *= 1024 * 1024;
-			else if (strchr(optarg, 'G') || strchr(optarg, 'g'))
-				max_size *= 1024 * 1024 * 1024;
-			break;
-		case 'V':
-			validate = true;
-			break;
-		case 'C':
-			pcache_slots = strtoul(optarg, NULL, 0);
-			break;
-		case 'O':
-			overlay_pool_size = strtoull(optarg, NULL, 0);
-			if (strchr(optarg, 'M') || strchr(optarg, 'm'))
-				overlay_pool_size *= 1024 * 1024;
-			else if (strchr(optarg, 'G') || strchr(optarg, 'g'))
-				overlay_pool_size *= 1024 * 1024 * 1024;
-			break;
-		case 'B':
-			overlay_buckets = strtoul(optarg, NULL, 0);
-			break;
-		case 'E':
-			empty_mode = true;
-			break;
-		case 'X':
-			export_mode = true;
-			break;
-		case 'M':
-			mem_model_opt = optarg;
+		case 'n':
+			l.participants = strtoul(optarg, NULL, 0);
+			if (!l.participants ||
+			    l.participants > DAXFS_MAX_PARTICIPANTS) {
+				fprintf(stderr, "Error: participants must be 1 to %d\n",
+					DAXFS_MAX_PARTICIPANTS);
+				return 1;
+			}
 			break;
 		case 'v':
 			print_version();
 			return 0;
 		case 'h':
+			print_usage(argv[0]);
+			return 0;
 		default:
 			print_usage(argv[0]);
-			return opt == 'h' ? 0 : 1;
+			return 1;
 		}
 	}
 
-	/* Detect split mode: DAX target + output backing file + source dir */
-	if ((heap_path || dax_path) && output_file && src_dir)
-		split_mode = true;
-
-	/* Validate export mode */
-	if (export_mode) {
-		if (!src_dir) {
-			fprintf(stderr, "Error: --export requires -d/--directory\n");
-			print_usage(argv[0]);
-			return 1;
-		}
-		if (output_file) {
-			fprintf(stderr, "Error: --export does not use -o/--output\n");
-			print_usage(argv[0]);
-			return 1;
-		}
-		if (!heap_path && !dax_path) {
-			fprintf(stderr, "Error: --export requires -H/--heap or -D/--dax\n");
-			print_usage(argv[0]);
-			return 1;
-		}
-		split_mode = false;
-	}
-
-	/* Validate options */
-	if (empty_mode) {
-		if (src_dir) {
-			fprintf(stderr, "Error: --empty and -d are mutually exclusive\n");
-			print_usage(argv[0]);
-			return 1;
-		}
-		if (!heap_path && !dax_path && !output_file) {
-			fprintf(stderr, "Error: output target required (-o, -H, or -D)\n");
-			print_usage(argv[0]);
-			return 1;
-		}
-		/* Default overlay pool for empty mode (buckets auto-sized below) */
-		if (!overlay_pool_size)
-			overlay_pool_size = DAXFS_DEFAULT_OVERLAY_POOL;
-	} else if (!src_dir) {
-		fprintf(stderr, "Error: -d/--directory is required (or use --empty)\n");
+	if (!src_dir || !heap_path == !dax_path || optind != argc) {
+		fprintf(stderr, "Error: need -d/--directory and either -H/--heap or -D/--dax\n");
 		print_usage(argv[0]);
 		return 1;
 	}
-
-	if (!output_file && !heap_path && !dax_path) {
-		fprintf(stderr, "Error: -o/--output, -H/--heap, or -D/--dax is required\n");
-		print_usage(argv[0]);
-		return 1;
-	}
-
 	if (heap_path && !mountpoint) {
-		fprintf(stderr, "Error: -m/--mountpoint is required with -H/--heap\n");
-		print_usage(argv[0]);
+		fprintf(stderr, "Error: -H/--heap needs -m/--mountpoint, or the memory is lost again\n");
 		return 1;
 	}
 
-	/* Default overlay pool for split/export mode (buckets auto-sized below) */
-	if (split_mode || export_mode) {
-		if (!overlay_pool_size)
-			overlay_pool_size = DAXFS_DEFAULT_OVERLAY_POOL;
-	} else if (!empty_mode && pcache_slots) {
-		fprintf(stderr, "Error: -C/--pcache-slots needs file data outside the image (split or export mode)\n");
+	printf("Scanning %s...\n", src_dir);
+	if (scan(src_dir) < 0)
+		return 1;
+	printf("Found %u inodes with %u names, %.2f MB of data\n", inode_count,
+	       name_count, (double)data_size / (1 << 20));
+
+	if (calculate_layout(&l, room, size) < 0)
+		return 1;
+	/* The rest of what was asked for is less than one cache set */
+	size = ALIGN(size ? size : l.total, page_size);
+	printf("Region of %.2f MB: %.2f MB for names and inodes, %.2f MB of page cache, %u participants\n",
+	       (double)size / (1 << 20),
+	       (double)(l.set_offset - l.bucket_offset) / (1 << 20),
+	       (double)(l.total - l.data_offset) / (1 << 20), l.participants);
+
+	mem = heap_path ? map_heap(heap_path, size, &dmabuf_fd) :
+			  map_dax(dax_path, size, &phys);
+	if (mem == MAP_FAILED) {
+		perror("cannot map the region");
 		return 1;
 	}
-
-	if (overlay_buckets && !overlay_pool_size) {
-		fprintf(stderr, "Error: -B/--buckets requires -O/--overlay\n");
+	if (write_region(mem, &l) < 0)
 		return 1;
+	munmap(mem, size);
+
+	if (!mountpoint) {
+		printf("Done. Use mount -t daxfs -o phys=0x%llx,size=%llu,export=%s none /mnt\n",
+		       phys, (unsigned long long)size, src_dir);
+		return 0;
 	}
-
-	/*
-	 * Auto-size the overlay bucket count from the pool unless the user gave
-	 * -B. Each overlay object (data page, inode, dirent) consumes one
-	 * bucket, so writable capacity is min(pool_pages, buckets); a fixed
-	 * default would cap a large pool (e.g. 64K buckets => 256MB at 4K pages
-	 * regardless of -O). Target ~2x pool pages so the open-addressed table
-	 * stays near 0.5 load (linear probing degrades badly when full) and
-	 * leaves room for metadata buckets. Floor at the historical default so
-	 * small pools and existing behavior are unchanged.
-	 */
-	if (overlay_pool_size && !overlay_buckets) {
-		uint64_t pool_pages = (overlay_pool_size + block_size - 1) /
-				      block_size;
-
-		overlay_buckets = next_power_of_2_u64(pool_pages * 2);
-		if (overlay_buckets < DAXFS_DEFAULT_BUCKET_COUNT)
-			overlay_buckets = DAXFS_DEFAULT_BUCKET_COUNT;
-	}
-
-	has_overlay = (overlay_pool_size > 0);
-
-	/* Validate overlay bucket count is power of 2 */
-	if (overlay_buckets && (overlay_buckets & (overlay_buckets - 1))) {
-		fprintf(stderr, "Error: --buckets must be a power of 2\n");
+	if (mount_region(dmabuf_fd, phys, size, src_dir, mountpoint) < 0)
 		return 1;
-	}
-
-	if (empty_mode) {
-		/* Empty mode: overlay + optional pcache, no base image */
-		total_size = calculate_empty_size(overlay_buckets, overlay_pool_size,
-						  pcache_slots);
-		printf("Empty mode: overlay + pcache\n");
-		printf("Overlay: %u buckets, %zu byte pool (%.2f MB)\n",
-		       overlay_buckets, overlay_pool_size,
-		       (double)overlay_pool_size / (1024 * 1024));
-		if (pcache_slots)
-			printf("Page cache: %u slots (%zu bytes)\n",
-			       pcache_slots,
-			       calculate_pcache_region_size(pcache_slots));
-		printf("Total size: %zu bytes (%.2f MB)\n", total_size,
-		       (double)total_size / (1024 * 1024));
-	} else {
-		printf("Scanning %s...\n", src_dir);
-		if (scan_directory(src_dir) < 0)
-			return 1;
-
-		printf("Found %u files\n", file_count);
-
-		build_tree();
-
-		if (split_mode || export_mode) {
-			if (calculate_offsets(true, export_mode) < 0)
-				return 1;
-			base_size = calculate_base_size(true);
-
-			/* Auto-calculate pcache slots if not specified */
-			if (pcache_slots == 0) {
-				if (export_mode) {
-					/* No backing blob; estimate from file count */
-					pcache_slots = file_count > 16 ?
-						prev_power_of_2(file_count) : 16;
-				} else {
-					uint32_t backing_pages = (backing_file_size +
-								  block_size - 1) /
-								 block_size;
-					pcache_slots = backing_pages > 0 ?
-						prev_power_of_2(backing_pages) : 16;
-				}
-				if (pcache_slots < 16)
-					pcache_slots = 16;
-			}
-
-			/* Validate pcache_slots is power of 2 */
-			if (pcache_slots & (pcache_slots - 1)) {
-				fprintf(stderr, "Error: --pcache-slots must be a power of 2\n");
-				return 1;
-			}
-
-			total_size = calculate_split_dax_size(base_size, overlay_buckets,
-							      overlay_pool_size,
-							      pcache_slots);
-
-			if (export_mode) {
-				printf("Export mode: metadata+overlay+cache -> DAX, files from %s\n",
-				       src_dir);
-			} else {
-				printf("Split mode: metadata+overlay+cache -> DAX, file data -> %s\n",
-				       output_file);
-				printf("Backing file size: %llu bytes (%.2f MB)\n",
-				       (unsigned long long)backing_file_size,
-				       (double)backing_file_size / (1024 * 1024));
-			}
-			printf("Base image size: %zu bytes (%.2f MB, metadata only)\n",
-			       base_size, (double)base_size / (1024 * 1024));
-			printf("Overlay: %u buckets, %zu byte pool (%.2f MB)\n",
-			       overlay_buckets, overlay_pool_size,
-			       (double)overlay_pool_size / (1024 * 1024));
-			printf("Page cache: %u slots (%zu bytes)\n",
-			       pcache_slots,
-			       calculate_pcache_region_size(pcache_slots));
-			printf("Total DAX size: %zu bytes (%.2f MB)\n", total_size,
-			       (double)total_size / (1024 * 1024));
-		} else {
-			(void)calculate_offsets(false, false);
-			base_size = calculate_base_size(false);
-			total_size = calculate_static_size(base_size, overlay_buckets,
-							   overlay_pool_size);
-
-			printf("Base image size: %zu bytes (%.2f MB)\n", base_size,
-			       (double)base_size / (1024 * 1024));
-			printf("Total image size: %zu bytes (%.2f MB)\n", total_size,
-			       (double)total_size / (1024 * 1024));
-			if (overlay_pool_size)
-				printf("Overlay: %u buckets, %zu byte pool (%.2f MB)\n",
-				       overlay_buckets, overlay_pool_size,
-				       (double)overlay_pool_size / (1024 * 1024));
-			printf("Mode: static (%s)\n",
-			       has_overlay ? "writable" : "read-only");
-		}
-	}
-
-	/* Use calculated size if -s not specified, otherwise validate */
-	if (!max_size) {
-		max_size = total_size;
-	} else if (total_size > max_size) {
-		fprintf(stderr, "Error: image size %zu exceeds requested size %zu\n",
-			total_size, max_size);
-		return 1;
-	}
-
-	if (heap_path) {
-		/* Allocate from DMA heap and write */
-		int heap_fd;
-		struct dma_heap_allocation_data alloc = {
-			.len = max_size,
-			.fd_flags = O_RDWR | O_CLOEXEC,
-		};
-
-		heap_fd = open(heap_path, O_RDWR);
-		if (heap_fd < 0) {
-			perror(heap_path);
-			return 1;
-		}
-
-		if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
-			perror("DMA_HEAP_IOCTL_ALLOC");
-			close(heap_fd);
-			return 1;
-		}
-		close(heap_fd);
-
-		dmabuf_fd = alloc.fd;
-		printf("Allocated %zu bytes from %s, dma-buf fd=%d\n",
-		       max_size, heap_path, dmabuf_fd);
-
-		mem = mmap(NULL, max_size, PROT_READ | PROT_WRITE,
-			   MAP_SHARED, dmabuf_fd, 0);
-
-		if (mem == MAP_FAILED) {
-			perror("mmap dmabuf");
-			close(dmabuf_fd);
-			return 1;
-		}
-
-		printf("Writing daxfs image...\n");
-		if (empty_mode) {
-			if (write_empty_image(mem, max_size, overlay_buckets,
-					      overlay_pool_size, pcache_slots) < 0) {
-				munmap(mem, max_size);
-				close(dmabuf_fd);
-				return 1;
-			}
-		} else if (export_mode) {
-			if (write_split_image(mem, max_size, src_dir, base_size,
-					      overlay_buckets, overlay_pool_size,
-					      pcache_slots) < 0) {
-				munmap(mem, max_size);
-				close(dmabuf_fd);
-				return 1;
-			}
-		} else if (split_mode) {
-			printf("Writing backing file to %s...\n", output_file);
-			if (write_backing_file(output_file, src_dir) < 0) {
-				munmap(mem, max_size);
-				close(dmabuf_fd);
-				return 1;
-			}
-
-			if (write_split_image(mem, max_size, src_dir, base_size,
-					      overlay_buckets, overlay_pool_size,
-					      pcache_slots) < 0) {
-				munmap(mem, max_size);
-				close(dmabuf_fd);
-				return 1;
-			}
-		} else {
-			if (write_static_image(mem, max_size, src_dir, base_size,
-					       overlay_buckets, overlay_pool_size) < 0) {
-				munmap(mem, max_size);
-				close(dmabuf_fd);
-				return 1;
-			}
-		}
-
-		munmap(mem, max_size);
-
-		/* Mount using the dma-buf fd via the new mount API */
-		printf("Mounting on %s (%s%s%s)...\n", mountpoint,
-		       has_overlay ? "writable" : "read-only",
-		       validate ? ", validating" : "",
-		       (split_mode || export_mode) ? ", backing-store" : "");
-		if (mount_daxfs_dmabuf(dmabuf_fd, mountpoint, has_overlay, validate,
-				       split_mode ? output_file : NULL,
-				       export_mode ? src_dir : NULL) < 0) {
-			close(dmabuf_fd);
-			return 1;
-		}
-		close(dmabuf_fd);
-
-		printf("Done. Mounted daxfs on %s\n", mountpoint);
-		ret = 0;
-	} else if (dax_path) {
-		unsigned long long dax_phys = 0;
-		size_t dax_size = 0;
-		bool is_dax_device;
-		int fd;
-
-		is_dax_device = (dax_device_info(dax_path, &dax_phys, &dax_size) == 0);
-
-		if (is_dax_device) {
-			printf("DAX device %s: phys=0x%llx size=%zu (%.0f MB)\n",
-			       dax_path, dax_phys, dax_size,
-			       (double)dax_size / (1024 * 1024));
-
-			if (max_size && max_size > dax_size) {
-				fprintf(stderr, "Error: requested size %zu exceeds device size %zu\n",
-					max_size, dax_size);
-				return 1;
-			}
-			if (!max_size)
-				max_size = total_size;
-			if (max_size > dax_size) {
-				fprintf(stderr, "Error: image size %zu exceeds device size %zu\n",
-					max_size, dax_size);
-				return 1;
-			}
-
-			fd = open(dax_path, O_RDWR);
-			if (fd < 0) {
-				perror(dax_path);
-				return 1;
-			}
-
-			mem = mmap(NULL, max_size, PROT_READ | PROT_WRITE,
-				   MAP_SHARED, fd, 0);
-			close(fd);
-		} else if (phys_addr) {
-			/* Pre-existing physical address (e.g. /dev/mem, FPGA BAR) */
-			dax_phys = phys_addr;
-
-			fd = open(dax_path, O_RDWR | O_SYNC);
-			if (fd < 0) {
-				perror(dax_path);
-				return 1;
-			}
-
-			printf("Device %s: mapping at phys=0x%llx\n",
-			       dax_path, dax_phys);
-
-			mem = mmap(NULL, max_size, PROT_READ | PROT_WRITE,
-				   MAP_SHARED, fd, dax_phys);
-			close(fd);
-		} else {
-			/* Allocator device (e.g. /dev/lazy_cma): alloc via ioctl, then mmap */
-			struct lazy_cma_allocation_data alloc = { 0 };
-
-			if (!max_size) {
-				fprintf(stderr, "Error: -s/--size is required with %s\n",
-					dax_path);
-				return 1;
-			}
-
-			fd = open(dax_path, O_RDWR | O_SYNC);
-			if (fd < 0) {
-				perror(dax_path);
-				return 1;
-			}
-
-			alloc.len = max_size;
-			alloc.node = -1;
-			snprintf(alloc.name, sizeof(alloc.name), "daxfs");
-			if (ioctl(fd, LAZY_CMA_IOCTL_ALLOC, &alloc) < 0) {
-				perror("LAZY_CMA_IOCTL_ALLOC");
-				close(fd);
-				return 1;
-			}
-			dax_phys = alloc.phys_addr;
-			printf("Allocated %zu bytes from %s at phys=0x%llx\n",
-			       max_size, dax_path, dax_phys);
-
-			mem = mmap(NULL, max_size, PROT_READ | PROT_WRITE,
-				   MAP_SHARED, fd, dax_phys);
-			close(fd);
-		}
-
-		if (mem == MAP_FAILED) {
-			perror("mmap");
-			return 1;
-		}
-
-		printf("Writing daxfs image to %s...\n", dax_path);
-		if (empty_mode) {
-			if (write_empty_image(mem, max_size, overlay_buckets,
-					      overlay_pool_size, pcache_slots) < 0) {
-				munmap(mem, max_size);
-				return 1;
-			}
-		} else if (export_mode) {
-			if (write_split_image(mem, max_size, src_dir, base_size,
-					      overlay_buckets, overlay_pool_size,
-					      pcache_slots) < 0) {
-				munmap(mem, max_size);
-				return 1;
-			}
-		} else if (split_mode) {
-			printf("Writing backing file to %s...\n", output_file);
-			if (write_backing_file(output_file, src_dir) < 0) {
-				munmap(mem, max_size);
-				return 1;
-			}
-
-			if (write_split_image(mem, max_size, src_dir, base_size,
-					      overlay_buckets, overlay_pool_size,
-					      pcache_slots) < 0) {
-				munmap(mem, max_size);
-				return 1;
-			}
-		} else {
-			if (write_static_image(mem, max_size, src_dir, base_size,
-					       overlay_buckets, overlay_pool_size) < 0) {
-				munmap(mem, max_size);
-				return 1;
-			}
-		}
-
-		munmap(mem, max_size);
-
-		if (mountpoint) {
-			/* Mount using phys+size via the new mount API */
-			printf("Mounting on %s (%s%s%s)...\n", mountpoint,
-			       has_overlay ? "writable" : "read-only",
-			       validate ? ", validating" : "",
-			       (split_mode || export_mode) ? ", backing-store" : "");
-			if (mount_daxfs_phys(dax_phys, max_size, mountpoint,
-					     has_overlay, validate,
-					     split_mode ? output_file : NULL,
-					     export_mode ? src_dir : NULL) < 0)
-				return 1;
-
-			printf("Done. Mounted daxfs on %s\n", mountpoint);
-		} else {
-			printf("Done. Use mount -t daxfs -o phys=0x%llx,size=%zu none /mnt\n",
-			       dax_phys, max_size);
-		}
-		ret = 0;
-	} else {
-		int fd;
-
-		fd = open(output_file, O_RDWR | O_CREAT | O_TRUNC, 0644);
-		if (fd < 0) {
-			perror(output_file);
-			return 1;
-		}
-
-		if (ftruncate(fd, total_size) < 0) {
-			perror("ftruncate");
-			close(fd);
-			return 1;
-		}
-
-		mem = mmap(NULL, total_size, PROT_READ | PROT_WRITE,
-			   MAP_SHARED, fd, 0);
-		close(fd);
-
-		if (mem == MAP_FAILED) {
-			perror("mmap");
-			return 1;
-		}
-
-		printf("Writing to %s...\n", output_file);
-		if (empty_mode) {
-			if (write_empty_image(mem, total_size, overlay_buckets,
-					      overlay_pool_size, pcache_slots) < 0) {
-				munmap(mem, total_size);
-				return 1;
-			}
-		} else {
-			if (write_static_image(mem, total_size, src_dir, base_size,
-					       overlay_buckets, overlay_pool_size) < 0) {
-				munmap(mem, total_size);
-				return 1;
-			}
-		}
-
-		munmap(mem, total_size);
-		printf("Done\n");
-		ret = 0;
-	}
-
-	return ret;
+	printf("Done. Mounted daxfs on %s\n", mountpoint);
+	return 0;
 }
