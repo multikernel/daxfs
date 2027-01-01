@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * daxfs shared-memory coherence backend.
+ * Atomics for memory that several kernels share
  *
- * All synchronization on shared DAX memory goes through these helpers so the
- * memory model is selectable per mount. COHERENT is the current, correct
- * behavior for a single hardware cache-coherence domain (multikernel). CXL3
- * is a scaffold for CXL 3.0 HDM-DB shared memory and is NOT yet validated;
- * see docs/COHERENCE.md.
+ * Everything that participants use to synchronize goes through these helpers.
+ * They take and return host-order values of little-endian fields. They are
+ * correct within one hardware cache-coherence domain, see docs/COHERENCE.md.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
@@ -17,109 +15,76 @@
 #include <linux/compiler.h>
 #include <asm/barrier.h>
 
-enum daxfs_mem_model {
-	DAXFS_MEM_COHERENT = 0,	/* regular cache-coherent memory (multikernel) */
-	DAXFS_MEM_CXL3,		/* CXL 3.0 HDM-DB shared memory (scaffold) */
-};
-
-/*
- * Compare-and-swap on a little-endian 64-bit shared field. Takes and returns
- * host-order values; returns the value previously at @ptr.
- */
-static inline u64 daxfs_cas64(enum daxfs_mem_model model,
-			      void *ptr, u64 old, u64 new)
+/* The read-modify-write helpers are full barriers when they succeed */
+static inline u64 daxfs_cas64(__le64 *ptr, u64 old, u64 new)
 {
-	switch (model) {
-	case DAXFS_MEM_CXL3:
-		/*
-		 * TODO(cxl): validate on hardware. CXL 3.0 HDM-DB maintains
-		 * inter-host coherence, so a normal LOCK CMPXCHG is expected to
-		 * be globally atomic. If a device needs explicit assist, it goes
-		 * here.
-		 */
-		return le64_to_cpu(cmpxchg((__le64 *)ptr, cpu_to_le64(old),
-					   cpu_to_le64(new)));
-	case DAXFS_MEM_COHERENT:
-	default:
-		return le64_to_cpu(cmpxchg((__le64 *)ptr, cpu_to_le64(old),
-					   cpu_to_le64(new)));
-	}
+	return le64_to_cpu(cmpxchg(ptr, cpu_to_le64(old), cpu_to_le64(new)));
 }
 
-/* As daxfs_cas64(), for a little-endian 32-bit shared field. */
-static inline u32 daxfs_cas32(enum daxfs_mem_model model,
-			      void *ptr, u32 old, u32 new)
+static inline u64 daxfs_load64(const __le64 *ptr)
 {
-	switch (model) {
-	case DAXFS_MEM_CXL3:
-		/* TODO(cxl): validate on hardware, as for daxfs_cas64(). */
-		return le32_to_cpu(cmpxchg((__le32 *)ptr, cpu_to_le32(old),
-					   cpu_to_le32(new)));
-	case DAXFS_MEM_COHERENT:
-	default:
-		return le32_to_cpu(cmpxchg((__le32 *)ptr, cpu_to_le32(old),
-					   cpu_to_le32(new)));
-	}
+	return le64_to_cpu(READ_ONCE(*ptr));
 }
 
-/* Ordered read of a little-endian 64-bit shared field (returns host order). */
-static inline u64 daxfs_load_once64(enum daxfs_mem_model model,
-				    const void *ptr)
+static inline u32 daxfs_load32(const __le32 *ptr)
 {
-	switch (model) {
-	case DAXFS_MEM_CXL3:
-		/* TODO(cxl): a non-HDM-DB device may need an invalidate first. */
-		return le64_to_cpu(READ_ONCE(*(const __le64 *)ptr));
-	case DAXFS_MEM_COHERENT:
-	default:
-		return le64_to_cpu(READ_ONCE(*(const __le64 *)ptr));
-	}
+	return le32_to_cpu(READ_ONCE(*ptr));
 }
 
-/* Ordered store of a host-order value as a little-endian 64-bit field. */
-static inline void daxfs_store_once64(enum daxfs_mem_model model,
-				      void *ptr, u64 val)
+static inline void daxfs_store64(__le64 *ptr, u64 val)
 {
-	switch (model) {
-	case DAXFS_MEM_CXL3:
-		/* TODO(cxl): a non-HDM-DB device may need a flush after. */
-		WRITE_ONCE(*(__le64 *)ptr, cpu_to_le64(val));
-		break;
-	case DAXFS_MEM_COHERENT:
-	default:
-		WRITE_ONCE(*(__le64 *)ptr, cpu_to_le64(val));
-		break;
-	}
+	WRITE_ONCE(*ptr, cpu_to_le64(val));
 }
 
-/* Order prior shared stores before a subsequent publishing CAS/store. */
-static inline void daxfs_publish_fence(enum daxfs_mem_model model)
+static inline void daxfs_store32(__le32 *ptr, u32 val)
 {
-	switch (model) {
-	case DAXFS_MEM_CXL3:
-		/* TODO(cxl): non-HDM-DB devices need CLWB + SFENCE here. */
-		smp_wmb();
-		break;
-	case DAXFS_MEM_COHERENT:
-	default:
-		smp_wmb();
-		break;
-	}
+	WRITE_ONCE(*ptr, cpu_to_le32(val));
 }
 
-/* Order a shared load after observing a published key/state. */
-static inline void daxfs_observe_fence(enum daxfs_mem_model model)
+/* Everything stored before is visible to whoever sees @val */
+static inline void daxfs_publish64(__le64 *ptr, u64 val)
 {
-	switch (model) {
-	case DAXFS_MEM_CXL3:
-		/* TODO(cxl): non-HDM-DB devices need an invalidate + LFENCE. */
-		smp_rmb();
-		break;
-	case DAXFS_MEM_COHERENT:
-	default:
-		smp_rmb();
-		break;
-	}
+	smp_store_release(ptr, cpu_to_le64(val));
+}
+
+static inline u64 daxfs_observe64(const __le64 *ptr)
+{
+	return le64_to_cpu(smp_load_acquire(ptr));
+}
+
+/* Returns the new value */
+static inline u64 daxfs_add64(__le64 *ptr, u64 add)
+{
+	u64 old, cur = daxfs_load64(ptr);
+
+	do {
+		old = cur;
+		cur = daxfs_cas64(ptr, old, old + add);
+	} while (cur != old);
+	return old + add;
+}
+
+static inline u32 daxfs_add32(__le32 *ptr, u32 add)
+{
+	__le32 old, cur = READ_ONCE(*ptr);
+
+	do {
+		old = cur;
+		cur = cmpxchg(ptr, old, cpu_to_le32(le32_to_cpu(old) + add));
+	} while (cur != old);
+	return le32_to_cpu(old) + add;
+}
+
+/* Clear @clear, then set @set. Returns the old value. */
+static inline u64 daxfs_change64(__le64 *ptr, u64 clear, u64 set)
+{
+	u64 old, cur = daxfs_load64(ptr);
+
+	do {
+		old = cur;
+		cur = daxfs_cas64(ptr, old, (old & ~clear) | set);
+	} while (cur != old);
+	return old;
 }
 
 #endif /* _DAXFS_COHERENCE_H */
