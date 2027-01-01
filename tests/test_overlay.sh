@@ -395,7 +395,8 @@ test_split_create() {
         return
     fi
 
-    local backing_size=$(stat -c %s "$BACKING_FILE")
+    local backing_size
+    backing_size=$(stat -c %s "$BACKING_FILE")
     if [ "$backing_size" -eq 0 ]; then
         fail "Split create" "Backing file is empty"
         return
@@ -736,7 +737,8 @@ test_overlay_truncate() {
     truncate -s 5 "$MNT/hello.txt" \
         || { fail "Overlay truncate" "Failed to truncate"; return; }
 
-    local size=$(stat -c %s "$MNT/hello.txt")
+    local size
+    size=$(stat -c %s "$MNT/hello.txt")
     if [ "$size" -ne 5 ]; then
         fail "Overlay truncate" "Size is $size, expected 5"
         return
@@ -817,7 +819,8 @@ test_overlay_extend_base_read() {
     run_test "read() returns zeros past extended base data"
 
     local ref="$TEST_DIR/extended.ref"
-    local size=$(stat -c %s "$SPLIT_SOURCE/largefile.bin")
+    local size
+    size=$(stat -c %s "$SPLIT_SOURCE/largefile.bin")
     cp "$SPLIT_SOURCE/largefile.bin" "$ref" &&
         truncate -s $((size + PAGE_SIZE * 2)) "$MNT/largefile.bin" "$ref" \
         || { fail "Extended base read" "Failed to extend file"; return; }
@@ -864,7 +867,8 @@ test_overlay_truncate_base() {
 
     local f="$MNT/truncbase.bin"
     local ref="$TEST_DIR/truncbase.ref"
-    local size=$(stat -c %s "$SPLIT_SOURCE/truncbase.bin")
+    local size
+    size=$(stat -c %s "$SPLIT_SOURCE/truncbase.bin")
     local cut=$((PAGE_SIZE + 100))
 
     head -c "$cut" "$SPLIT_SOURCE/truncbase.bin" > "$ref" &&
