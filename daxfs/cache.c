@@ -1,817 +1,499 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * daxfs shared page cache
+ * daxfs page cache: the one copy of file data that all kernels share
  *
- * Demand-paged cache in DAX memory for backing store mode. Within one
- * hardware cache-coherence domain (multikernel), the cache is visible to all
- * kernels via hardware coherence with no software coherency protocol. Cross-
- * host CXL sharing requires hardware coherence; see docs/COHERENCE.md.
- *
- * Multi-file support: tags encode (ino, pgoff), so each cache
- * slot is associated with a specific file and page offset. Multiple
- * backing files can be registered, each associated with an inode number.
+ * Whoever uses a page pins its slot first and then checks that the slot still
+ * has the page. Whoever evicts a page first takes the slot out of the VALID
+ * state and then checks for pins. So one of them sees the other.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
 
 #include <linux/fs.h>
-#include <linux/slab.h>
-#include <linux/kthread.h>
 #include <linux/delay.h>
+#include <linux/sched/signal.h>
 #include "daxfs.h"
 
-static u32 pcache_hash(struct daxfs_pcache *pc, u64 tag)
+#define READAHEAD_PAGES		32
+#define MAKE_ROOM_TRIES		2000	/* About 2 seconds */
+
+struct daxfs_slot *daxfs_cache_slot(struct daxfs_info *info, u64 slot)
 {
-	return (u32)(tag & pc->hash_mask);
+	return &info->sets[slot / DAXFS_SET_SLOTS].slots[slot % DAXFS_SET_SLOTS];
 }
 
-static u64 slot_cmpxchg(struct daxfs_pcache *pc,
-			struct daxfs_pcache_slot *slot, u64 old_val, u64 new_val)
+static u64 tag_set(struct daxfs_info *info, u64 tag)
 {
-	return daxfs_cas64(pc->mem_model, &slot->state_tag, old_val, new_val);
+	return ((daxfs_hash(tag) >> 32) * info->set_count) >> 32;
 }
 
-static u64 slot_read(struct daxfs_pcache *pc, struct daxfs_pcache_slot *slot)
+static __le32 *slot_pins(struct daxfs_info *info, u64 slot)
 {
-	return daxfs_load_once64(pc->mem_model, &slot->state_tag);
+	return &info->pins[slot * info->participant_count];
 }
 
-static void pcache_inc_pending(struct daxfs_pcache *pc)
+static void pin_slot(struct daxfs_info *info, u64 slot, bool write)
 {
-	struct daxfs_pcache_header *hdr = pc->header;
-	u32 old_val, new_val;
-
-	do {
-		old_val = le32_to_cpu(READ_ONCE(hdr->pending_count));
-		new_val = old_val + 1;
-	} while (daxfs_cas32(pc->mem_model, &hdr->pending_count,
-			     old_val, new_val) != old_val);
+	daxfs_add32(slot_pins(info, slot) + info->idx,
+		    write ? DAXFS_PIN_WRITE : DAXFS_PIN_READ);
 }
 
-static void pcache_dec_pending(struct daxfs_pcache *pc)
+void daxfs_cache_put(struct daxfs_info *info, u64 slot, bool write)
 {
-	struct daxfs_pcache_header *hdr = pc->header;
-	u32 old_val, new_val;
-
-	do {
-		old_val = le32_to_cpu(READ_ONCE(hdr->pending_count));
-		if (old_val == 0)
-			break;
-		new_val = old_val - 1;
-	} while (daxfs_cas32(pc->mem_model, &hdr->pending_count,
-			     old_val, new_val) != old_val);
+	/* Recovery has dropped the pins, and the entry may have a new owner */
+	if (unlikely(daxfs_fenced(info)))
+		return;
+	daxfs_add32(slot_pins(info, slot) + info->idx,
+		    -(write ? DAXFS_PIN_WRITE : DAXFS_PIN_READ));
 }
 
-/*
- * Find a backing file for the given inode number.
- * O(1) via direct array lookup.
- */
-static struct file *pcache_find_backing(struct daxfs_pcache *pc, u64 ino)
+static bool slot_pinned(struct daxfs_info *info, u64 slot)
 {
-	if (ino < pc->backing_array_size && pc->backing_array)
-		return pc->backing_array[ino];
-	return NULL;
-}
-
-static int pcache_fill_slot(struct daxfs_pcache *pc, u32 slot_idx, u64 tag)
-{
-	u64 ino = PCACHE_TAG_INO(tag);
-	u64 pgoff = PCACHE_TAG_PGOFF(tag);
-	u32 bsize = pc->block_size;
-	loff_t pos = (loff_t)pgoff << pc->block_shift;
-	void *dst = pc->data + (u64)slot_idx * bsize;
-	struct file *backing;
-	ssize_t n;
-	u64 old_val, new_val;
-
-	backing = pcache_find_backing(pc, ino);
-	if (!backing) {
-		/* No backing file — revert slot to FREE so it can be reused */
-		old_val = PCACHE_MAKE(PCACHE_STATE_PENDING, tag);
-		new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
-		if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) ==
-		    old_val)
-			pcache_dec_pending(pc);
-		return -ENOENT;
-	}
-
-	n = kernel_read(backing, dst, bsize, &pos);
-	if (n < 0) {
-		pr_err_ratelimited("daxfs: pcache read error ino=%llu pgoff=%llu: %zd\n",
-				   ino, pgoff, n);
-		/* Revert to FREE so the slot can be retried later */
-		old_val = PCACHE_MAKE(PCACHE_STATE_PENDING, tag);
-		new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
-		if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) ==
-		    old_val)
-			pcache_dec_pending(pc);
-		return (int)n;
-	}
-
-	if (n < bsize)
-		memset(dst + n, 0, bsize - n);
-
-	daxfs_publish_fence(pc->mem_model);
-
-	/* Transition PENDING → VALID */
-	old_val = PCACHE_MAKE(PCACHE_STATE_PENDING, tag);
-	new_val = PCACHE_MAKE(PCACHE_STATE_VALID, tag);
-	if (slot_cmpxchg(pc, &pc->slots[slot_idx], old_val, new_val) == old_val)
-		pcache_dec_pending(pc);
-
-	return 0;
-}
-
-static void pcache_clock_sweep(struct daxfs_pcache *pc);
-
-static int daxfs_pcache_fill_thread(void *data)
-{
-	struct daxfs_pcache *pc = data;
+	__le32 *pins = slot_pins(info, slot);
 	u32 i;
 
-	while (!kthread_should_stop()) {
-		u32 pending = le32_to_cpu(READ_ONCE(pc->header->pending_count));
+	for (i = 0; i < info->participant_count; i++)
+		if (daxfs_load32(&pins[i]))
+			return true;
+	return false;
+}
 
-		if (pending == 0) {
-			pcache_clock_sweep(pc);
-			usleep_range(1000, 2000);
-			continue;
-		}
+bool daxfs_cache_has_writers(struct daxfs_info *info, u64 slot)
+{
+	__le32 *pins = slot_pins(info, slot);
+	u32 i;
 
-		for (i = 0; i < pc->slot_count && !kthread_should_stop(); i++) {
-			u64 val = slot_read(pc, &pc->slots[i]);
+	for (i = 0; i < info->participant_count; i++)
+		if (DAXFS_PIN_WRITERS(daxfs_load32(&pins[i])))
+			return true;
+	return false;
+}
 
-			if (PCACHE_STATE(val) == PCACHE_STATE_PENDING)
-				pcache_fill_slot(pc, i, PCACHE_TAG(val));
-		}
+/* Call after the change to the page, and before dropping the write pin */
+void daxfs_cache_dirty(struct daxfs_info *info, u64 slot)
+{
+	daxfs_change64(&daxfs_cache_slot(info, slot)->state, 0,
+		       DAXFS_SLOT_DIRTY);
+}
 
-		pcache_clock_sweep(pc);
+/* Change the state but not the flags, which others may set at any time */
+static void slot_set_state(struct daxfs_slot *s, u64 state)
+{
+	daxfs_change64(&s->state, 0xf | DAXFS_SLOT_OWNER_MASK, state);
+}
+
+/* Returns the slot that has @tag in any state but free, or -1 */
+static s64 find_slot(struct daxfs_info *info, u64 tag)
+{
+	u64 first = tag_set(info, tag) * DAXFS_SET_SLOTS;
+	u64 slot;
+
+	for (slot = first; slot < first + DAXFS_SET_SLOTS; slot++) {
+		struct daxfs_slot *s = daxfs_cache_slot(info, slot);
+
+		if (daxfs_load64(&s->tag) == tag &&
+		    DAXFS_SLOT_STATE(daxfs_load64(&s->state)) != DAXFS_SLOT_FREE)
+			return slot;
+	}
+	return -1;
+}
+
+/* Returns whether the slot, which must be pinned, has the page */
+static bool slot_has_page(struct daxfs_slot *s, u64 tag)
+{
+	return DAXFS_SLOT_STATE(daxfs_observe64(&s->state)) ==
+			DAXFS_SLOT_VALID && daxfs_observe64(&s->tag) == tag;
+}
+
+/* Have the storage participant fill a PENDING slot */
+static void request_fill(struct daxfs_info *info, u64 slot)
+{
+	daxfs_change64(&info->fill[slot / 64], 0, BIT_ULL(slot % 64));
+	if (info->host)
+		wake_up(&info->fill_wait);
+}
+
+/* The set must be locked. On success the slot is FILLING, by this kernel. */
+static bool take_slot(struct daxfs_info *info, u64 slot)
+{
+	struct daxfs_slot *s = daxfs_cache_slot(info, slot);
+	u64 evicting = DAXFS_SLOT_EVICTING | DAXFS_SLOT_OWNER(info->idx);
+	u64 filling = DAXFS_SLOT_FILLING | DAXFS_SLOT_OWNER(info->idx);
+	u64 state = daxfs_load64(&s->state);
+
+	switch (DAXFS_SLOT_STATE(state)) {
+	case DAXFS_SLOT_FREE:
+	case DAXFS_SLOT_FAILED:
+		return daxfs_cas64(&s->state, state, filling) == state;
+	case DAXFS_SLOT_VALID:
+		break;
+	default:
+		return false;
 	}
 
-	return 0;
-}
-
-static inline void pcache_touch(struct daxfs_pcache_slot *slot)
-{
-	if (!READ_ONCE(slot->ref_bit))
-		WRITE_ONCE(slot->ref_bit, cpu_to_le32(1));
-}
-
-/*
- * Pin a VALID slot by CAS-incrementing its refcount.
- * Returns true on success, false if slot state changed (caller retries).
- */
-static bool pcache_pin_slot(struct daxfs_pcache *pc,
-			    struct daxfs_pcache_slot *slot, u64 expected_val)
-{
-	u64 new_val;
-
-	if (PCACHE_REFCNT(expected_val) >= PCACHE_REFCNT_MAX)
+	if ((state & (DAXFS_SLOT_DIRTY | DAXFS_SLOT_FLUSHING)) ||
+	    slot_pinned(info, slot) ||
+	    daxfs_cas64(&s->state, state, evicting) != state)
 		return false;
 
-	new_val = expected_val + PCACHE_REFCNT_INC;
-	return slot_cmpxchg(pc, slot, expected_val, new_val) == expected_val;
+	/* A writer that has let go of the page has set DIRTY before */
+	if (!slot_pinned(info, slot) &&
+	    daxfs_cas64(&s->state, evicting, filling) == evicting)
+		return true;
+
+	slot_set_state(s, DAXFS_SLOT_VALID);
+	return false;
 }
 
 /*
- * Unpin a slot by CAS-decrementing its refcount.
+ * Find a slot for @tag and mark it FILLING. Returns -EAGAIN if the page has
+ * turned up in the cache, or -ENOSPC if the whole set is in use.
  */
-void daxfs_pcache_put_page(struct daxfs_info *info, s32 slot_idx)
+static s64 claim_slot(struct daxfs_info *info, u64 tag)
 {
-	struct daxfs_pcache *pc = info->pcache;
-	u64 val, new_val;
-
-	if (!pc || slot_idx < 0)
-		return;
-
-	do {
-		val = slot_read(pc, &pc->slots[slot_idx]);
-		if (PCACHE_REFCNT(val) == 0) {
-			WARN_ON_ONCE(1);
-			return;
-		}
-		new_val = val - PCACHE_REFCNT_INC;
-	} while (slot_cmpxchg(pc, &pc->slots[slot_idx], val, new_val) != val);
-}
-
-/*
- * Clock sweep: advance evict_hand by PCACHE_SWEEP_BATCH slots
- * and clear ref_bit on VALID slots in that range.
- */
-static void pcache_clock_sweep(struct daxfs_pcache *pc)
-{
-	u32 old_hand, new_hand, i;
-
-	old_hand = le32_to_cpu(READ_ONCE(pc->header->evict_hand));
-	new_hand = (old_hand + PCACHE_SWEEP_BATCH) & pc->hash_mask;
-
-	/* Atomically advance the hand; if another kernel won the race, skip */
-	if (daxfs_cas32(pc->mem_model, &pc->header->evict_hand,
-			old_hand, new_hand) != old_hand)
-		return;
-
-	for (i = 0; i < PCACHE_SWEEP_BATCH; i++) {
-		u32 idx = (old_hand + i) & pc->hash_mask;
-		u64 val = slot_read(pc, &pc->slots[idx]);
-
-		if (PCACHE_STATE(val) == PCACHE_STATE_VALID)
-			WRITE_ONCE(pc->slots[idx].ref_bit, cpu_to_le32(0));
-	}
-}
-
-/*
- * Wait for a PENDING slot to become VALID with matching tag.
- * Pins the slot (increments refcount) before returning.
- * Returns data pointer, ERR_PTR(-EAGAIN) if slot went FREE (caller retries),
- * or ERR_PTR(-EIO) on timeout.
- */
-static void *pcache_wait_valid(struct daxfs_pcache *pc, u32 target_idx,
-			       u64 desired_tag, s32 *pinned_slot)
-{
-	int timeout_us = 10000;
-
-	while (timeout_us > 0) {
-		u64 val = slot_read(pc, &pc->slots[target_idx]);
-
-		if (PCACHE_STATE(val) == PCACHE_STATE_VALID &&
-		    PCACHE_TAG(val) == desired_tag) {
-			if (!pcache_pin_slot(pc, &pc->slots[target_idx], val)) {
-				cpu_relax();
-				timeout_us--;
-				continue;
-			}
-			daxfs_observe_fence(pc->mem_model);
-			pcache_touch(&pc->slots[target_idx]);
-			if (pinned_slot)
-				*pinned_slot = (s32)target_idx;
-			return pc->data + (u64)target_idx * pc->block_size;
-		}
-		if (PCACHE_STATE(val) == PCACHE_STATE_FREE)
-			return ERR_PTR(-EAGAIN);
-		cpu_relax();
-		udelay(1);
-		timeout_us--;
-	}
-	pr_err_ratelimited("daxfs: pcache timeout waiting for slot %u\n",
-			   target_idx);
-	return ERR_PTR(-EIO);
-}
-
-static noinline void *pcache_slow_path(struct daxfs_pcache *pc,
-				       u32 slot_idx, u64 desired_tag,
-				       u64 val, s32 *pinned_slot);
-
-/*
- * Core cache lookup — multi-file version.
- *
- * Pins the returned slot (increments refcount). Caller MUST call
- * daxfs_pcache_put_page() when done reading the data.
- *
- * @info: filesystem info
- * @ino: inode number of the file
- * @pgoff: page offset within the file's backing data
- * @pinned_slot: output, set to slot index if pinned (-1 if not)
- */
-void *daxfs_pcache_get_page(struct daxfs_info *info, u64 ino, u64 pgoff,
-			    s32 *pinned_slot)
-{
-	struct daxfs_pcache *pc = info->pcache;
-	u64 desired_tag = PCACHE_TAG_MAKE(ino, pgoff);
-	u32 slot_idx;
-	u64 val;
-
-	if (pinned_slot)
-		*pinned_slot = -1;
-
-	if (unlikely(!pc))
-		return ERR_PTR(-ENOENT);
-
-	/*
-	 * PCACHE_TAG_MAKE packs pgoff into DAXFS_PGOFF_BITS. A pgoff past
-	 * DAXFS_MAX_PGOFF would alias an earlier page's slot (identical
-	 * tag) and, on fill, read the wrong backing offset, silently
-	 * returning corrupt data. Reject it, mirroring daxfs_overlay_get_page().
-	 * mkdaxfs refuses to build such images; this guards malformed ones.
-	 */
-	if (unlikely(pgoff > DAXFS_MAX_PGOFF))
-		return ERR_PTR(-EFBIG);
-
-	slot_idx = pcache_hash(pc, desired_tag);
-
-	val = slot_read(pc, &pc->slots[slot_idx]);
-
-	/* Fast path: VALID with matching tag and refcount 0 */
-	if (likely(PCACHE_STATE(val) == PCACHE_STATE_VALID &&
-		   PCACHE_TAG(val) == desired_tag)) {
-		if (pcache_pin_slot(pc, &pc->slots[slot_idx], val)) {
-			daxfs_observe_fence(pc->mem_model);
-			pcache_touch(&pc->slots[slot_idx]);
-			if (pinned_slot)
-				*pinned_slot = (s32)slot_idx;
-			return pc->data + (u64)slot_idx * pc->block_size;
-		}
-	}
-
-	return pcache_slow_path(pc, slot_idx, desired_tag, val, pinned_slot);
-}
-
-static noinline void *pcache_slow_path(struct daxfs_pcache *pc,
-				       u32 slot_idx, u64 desired_tag,
-				       u64 val, s32 *pinned_slot)
-{
-	u64 new_val;
-	int retries = 0;
-	u32 i;
-
-restart:
-	if (retries++ > 100)
-		return ERR_PTR(-EIO);
-
-	/*
-	 * Phase 1 — Linear probe: scan PCACHE_PROBE_LEN slots from primary
-	 * index. On hit return (pinned), track first FREE slot, wait on
-	 * matching PENDING.
-	 */
-	{
-		s32 first_free = -1;
-
-		for (i = 0; i < PCACHE_PROBE_LEN; i++) {
-			u32 idx = (slot_idx + i) & pc->hash_mask;
-
-			val = slot_read(pc, &pc->slots[idx]);
-
-			switch (PCACHE_STATE(val)) {
-			case PCACHE_STATE_VALID:
-				if (PCACHE_TAG(val) == desired_tag) {
-					if (!pcache_pin_slot(pc, &pc->slots[idx],
-							     val))
-						goto restart;
-					daxfs_observe_fence(pc->mem_model);
-					pcache_touch(&pc->slots[idx]);
-					if (pinned_slot)
-						*pinned_slot = (s32)idx;
-					return pc->data + (u64)idx * pc->block_size;
-				}
-				break;
-
-			case PCACHE_STATE_FREE:
-				if (first_free < 0)
-					first_free = (s32)idx;
-				break;
-
-			case PCACHE_STATE_PENDING:
-				if (PCACHE_TAG(val) == desired_tag) {
-					void *ret = pcache_wait_valid(pc, idx,
-								      desired_tag,
-								      pinned_slot);
-					if (ret == ERR_PTR(-EAGAIN))
-						goto restart;
-					return ret;
-				}
-				break;
-			}
-		}
-
-		/*
-		 * Phase 2 — Claim FREE slot: if one was found during probe,
-		 * attempt to claim it.
-		 */
-		if (first_free >= 0) {
-			u32 free_idx = (u32)first_free;
-
-			val = slot_read(pc, &pc->slots[free_idx]);
-			if (PCACHE_STATE(val) != PCACHE_STATE_FREE)
-				goto restart;
-
-			new_val = PCACHE_MAKE(PCACHE_STATE_PENDING, desired_tag);
-			if (slot_cmpxchg(pc, &pc->slots[free_idx], val, new_val) != val)
-				goto restart;
-
-			pcache_inc_pending(pc);
-
-			if (!list_empty(&pc->backing_files)) {
-				pcache_fill_slot(pc, free_idx, desired_tag);
-				/* Pin the freshly-filled slot */
-				val = slot_read(pc, &pc->slots[free_idx]);
-				if (PCACHE_STATE(val) == PCACHE_STATE_VALID &&
-				    PCACHE_TAG(val) == desired_tag &&
-				    pcache_pin_slot(pc, &pc->slots[free_idx], val)) {
-					pcache_touch(&pc->slots[free_idx]);
-					if (pinned_slot)
-						*pinned_slot = (s32)free_idx;
-					return pc->data + (u64)free_idx * pc->block_size;
-				}
-				goto restart;
-			}
-
-			/* Spawn kernel: wait for host to fill */
-			{
-				void *ret = pcache_wait_valid(pc, free_idx,
-							      desired_tag,
-							      pinned_slot);
-				if (ret == ERR_PTR(-EAGAIN))
-					goto restart;
-				return ret;
-			}
-		}
-	}
-
-	/*
-	 * Phase 3 — Clock-based victim selection: all probe slots occupied.
-	 *
-	 * Only evict VALID slots with refcount == 0 (no active readers).
-	 * Pass 1: find a cold victim (ref_bit=0, refcount=0).
-	 */
-	for (i = 0; i < PCACHE_PROBE_LEN; i++) {
-		u32 idx = (slot_idx + i) & pc->hash_mask;
-
-		val = slot_read(pc, &pc->slots[idx]);
-		if (PCACHE_STATE(val) == PCACHE_STATE_VALID &&
-		    PCACHE_REFCNT(val) == 0 &&
-		    !le32_to_cpu(READ_ONCE(pc->slots[idx].ref_bit))) {
-			new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
-			if (slot_cmpxchg(pc, &pc->slots[idx], val, new_val) == val)
-				goto restart;
-		}
-	}
-
-	/*
-	 * All-hot case: all probe slots have ref_bit=1. Clear ref_bits in the
-	 * probe window, then briefly yield so other hosts can re-touch their
-	 * genuinely hot entries. Re-scan for a cold, unpinned victim.
-	 */
-	for (i = 0; i < PCACHE_PROBE_LEN; i++) {
-		u32 idx = (slot_idx + i) & pc->hash_mask;
-
-		WRITE_ONCE(pc->slots[idx].ref_bit, cpu_to_le32(0));
-	}
-
-	cpu_relax();
-
-	/* Re-scan: only evict slots with refcount == 0 */
-	for (i = 0; i < PCACHE_PROBE_LEN; i++) {
-		u32 idx = (slot_idx + i) & pc->hash_mask;
-
-		val = slot_read(pc, &pc->slots[idx]);
-		if (PCACHE_STATE(val) == PCACHE_STATE_VALID &&
-		    PCACHE_REFCNT(val) == 0 &&
-		    !le32_to_cpu(READ_ONCE(pc->slots[idx].ref_bit))) {
-			new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
-			if (slot_cmpxchg(pc, &pc->slots[idx], val, new_val) == val)
-				goto restart;
-		}
-	}
-
-	/*
-	 * Final fallback: extreme contention, all still hot or pinned.
-	 * Evict the first VALID slot with refcount == 0.
-	 */
-	for (i = 0; i < PCACHE_PROBE_LEN; i++) {
-		u32 idx = (slot_idx + i) & pc->hash_mask;
-
-		val = slot_read(pc, &pc->slots[idx]);
-		if (PCACHE_STATE(val) == PCACHE_STATE_VALID &&
-		    PCACHE_REFCNT(val) == 0) {
-			new_val = PCACHE_MAKE(PCACHE_STATE_FREE, 0);
-			if (slot_cmpxchg(pc, &pc->slots[idx], val, new_val) == val)
-				goto restart;
-		}
-	}
-
-	/* All cmpxchg attempts failed — retry from scratch */
-	goto restart;
-}
-
-/*
- * Ensure the backing_array is large enough for the given ino.
- */
-static int pcache_grow_backing_array(struct daxfs_pcache *pc, u64 ino)
-{
-	u32 new_size;
-	struct file **new_array;
-
-	if (ino < pc->backing_array_size)
-		return 0;
-
-	new_size = (u32)(ino + 1);
-	new_array = krealloc(pc->backing_array,
-			     new_size * sizeof(struct file *), GFP_KERNEL);
-	if (!new_array)
-		return -ENOMEM;
-
-	memset(new_array + pc->backing_array_size, 0,
-	       (new_size - pc->backing_array_size) * sizeof(struct file *));
-	pc->backing_array = new_array;
-	pc->backing_array_size = new_size;
-	return 0;
-}
-
-/*
- * Add a backing file for a specific inode, sharing an already-open file.
- */
-static int pcache_add_backing_file(struct daxfs_pcache *pc, u64 ino,
-				   struct file *f)
-{
-	struct daxfs_pcache_backing *b;
-	int ret;
-
-	/* Populate O(1) lookup array */
-	ret = pcache_grow_backing_array(pc, ino);
-	if (ret)
-		return ret;
-	if (pc->backing_array[ino])
-		fput(pc->backing_array[ino]);
-	pc->backing_array[ino] = get_file(f);
-
-	/* Keep list for cleanup */
-	b = kzalloc(sizeof(*b), GFP_KERNEL);
-	if (!b)
-		return -ENOMEM;
-
-	b->ino = ino;
-	b->file = get_file(f);
-	list_add(&b->list, &pc->backing_files);
-	return 0;
-}
-
-/*
- * Recursively walk a directory in the base image and register export files.
- */
-static int pcache_register_export_dir(struct daxfs_info *info,
-				      struct daxfs_pcache *pc,
-				      u32 dir_ino, const char *dir_path)
-{
-	struct daxfs_base_inode *dir_raw;
-	struct daxfs_dirent *dirents;
-	u32 num_entries, i;
-
-	if (dir_ino < 1 || dir_ino > info->base_inode_count)
-		return 0;
-
-	dir_raw = &info->base_inodes[dir_ino - 1];
-	if (!S_ISDIR(le32_to_cpu(dir_raw->mode)))
-		return 0;
-
-	dirents = daxfs_get_base_dirents(info, dir_ino, &num_entries);
-	for (i = 0; i < num_entries; i++) {
-		struct daxfs_dirent *de = &dirents[i];
-		u32 child_ino = le32_to_cpu(de->ino);
-		u16 name_len = daxfs_dirent_name_len(de);
-		u32 mode = le32_to_cpu(de->mode);
-		char *child_path;
-
-		child_path = kasprintf(GFP_KERNEL, "%s/%.*s",
-				       dir_path, name_len, de->name);
-		if (!child_path)
-			return -ENOMEM;
-
-		if (S_ISREG(mode)) {
-			struct file *f;
-
-			f = filp_open(child_path, O_RDONLY | O_LARGEFILE, 0);
-			if (IS_ERR(f)) {
-				pr_warn("daxfs: export: cannot open '%s': %ld\n",
-					child_path, PTR_ERR(f));
-				kfree(child_path);
-				continue;
-			}
-			pcache_add_backing_file(pc, child_ino, f);
-			fput(f);
-		} else if (S_ISDIR(mode)) {
-			int ret;
-
-			ret = pcache_register_export_dir(info, pc,
-							 child_ino, child_path);
-			if (ret) {
-				kfree(child_path);
-				return ret;
-			}
-		}
-		/* Symlinks: skip (data stored inline in base image) */
-
-		kfree(child_path);
-	}
-
-	return 0;
-}
-
-/*
- * Initialize pcache for export mode: walk the base image tree and
- * register each regular file from the export directory.
- */
-int daxfs_pcache_init_export(struct daxfs_info *info, const char *export_path)
-{
-	struct daxfs_pcache *pc = info->pcache;
-	u32 root_ino = le32_to_cpu(info->super->root_inode);
-	int ret;
-
-	if (!pc)
-		return -EINVAL;
-
-	ret = pcache_register_export_dir(info, pc, root_ino, export_path);
+	u64 set = tag_set(info, tag), first = set * DAXFS_SET_SLOTS;
+	s64 found, ret;
+	int pass;
+	u64 slot;
+
+	ret = daxfs_lock(info, &info->sets[set].lock);
 	if (ret)
 		return ret;
 
-	/* Start fill kthread (not started by daxfs_pcache_init with NULL) */
-	pc->fill_thread = kthread_run(daxfs_pcache_fill_thread, pc,
-				      "daxfs-pcache");
-	if (IS_ERR(pc->fill_thread)) {
-		int err = PTR_ERR(pc->fill_thread);
+	found = find_slot(info, tag);
+	if (found >= 0) {
+		u64 state = daxfs_load64(&daxfs_cache_slot(info, found)->state);
 
-		pr_err("daxfs: failed to start pcache fill thread: %d\n", err);
-		pc->fill_thread = NULL;
-		return err;
+		ret = DAXFS_SLOT_STATE(state) == DAXFS_SLOT_FAILED &&
+		      take_slot(info, found) ? found : -EAGAIN;
+		goto out;
 	}
 
-	pr_info("daxfs: pcache initialized with %u slots, export=%s\n",
-		pc->slot_count, export_path);
+	/* Free slots, then pages not used of late, then any page */
+	for (pass = 0; pass < 3; pass++) {
+		for (slot = first; slot < first + DAXFS_SET_SLOTS; slot++) {
+			struct daxfs_slot *s = daxfs_cache_slot(info, slot);
+			u64 state = daxfs_load64(&s->state);
 
-	return 0;
-}
-
-/*
- * Add a backing file for a specific inode (opens the path).
- */
-int daxfs_pcache_add_backing(struct daxfs_info *info, u64 ino,
-			     const char *path)
-{
-	struct daxfs_pcache *pc = info->pcache;
-	struct file *f;
-	int ret;
-
-	if (!pc)
-		return -EINVAL;
-
-	f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
-	if (IS_ERR(f)) {
-		pr_err("daxfs: failed to open backing file '%s': %ld\n",
-		       path, PTR_ERR(f));
-		return PTR_ERR(f);
+			if (pass == 0 &&
+			    DAXFS_SLOT_STATE(state) == DAXFS_SLOT_VALID)
+				continue;
+			if (pass == 1 && (state & DAXFS_SLOT_ACCESSED)) {
+				daxfs_change64(&s->state, DAXFS_SLOT_ACCESSED,
+					       0);
+				continue;
+			}
+			if (take_slot(info, slot)) {
+				daxfs_publish64(&s->tag, tag);
+				ret = slot;
+				goto out;
+			}
+		}
 	}
-
-	ret = pcache_add_backing_file(pc, ino, f);
-	fput(f);
+	ret = -ENOSPC;
+out:
+	daxfs_unlock(info, &info->sets[set].lock);
 	return ret;
 }
 
-/*
- * Register all regular-file base inodes against a single backing file.
- */
-static int pcache_register_base_inodes(struct daxfs_info *info, struct file *f)
+/* Returns whether the storage participant is needed to fill a claimed slot */
+static bool start_fill(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		       u64 slot, u64 pgoff)
 {
-	struct daxfs_pcache *pc = info->pcache;
-	u32 i, count = info->base_inode_count;
-	int ret;
+	struct daxfs_slot *s = daxfs_cache_slot(info, slot);
 
-	for (i = 0; i < count; i++) {
-		struct daxfs_base_inode *raw = &info->base_inodes[i];
-		u32 mode = le32_to_cpu(raw->mode);
+	if (pgoff << PAGE_SHIFT < daxfs_load64(&entry->host_valid)) {
+		daxfs_change64(&s->state, ~0ULL, DAXFS_SLOT_PENDING);
+		request_fill(info, slot);
+		return true;
+	}
 
-		if (!S_ISREG(mode))
+	memset(daxfs_cache_data(info, slot), 0, PAGE_SIZE);
+	daxfs_change64(&s->state, ~0ULL, DAXFS_SLOT_VALID);
+	return false;
+}
+
+/* Programs read files from start to end, and the host reads ahead as well */
+static void read_ahead(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		       u64 pgoff)
+{
+	u64 ino = le64_to_cpu(entry->ino);
+	u64 end = min(daxfs_load64(&entry->size),
+		      daxfs_load64(&entry->host_valid));
+	int i;
+
+	for (i = 0; i < READAHEAD_PAGES; i++, pgoff++) {
+		s64 slot;
+
+		if (pgoff << PAGE_SHIFT >= end)
+			break;
+		if (find_slot(info, DAXFS_TAG_MAKE(ino, pgoff)) >= 0)
 			continue;
-
-		ret = pcache_add_backing_file(pc, i + 1, f);
-		if (ret)
-			return ret;
+		slot = claim_slot(info, DAXFS_TAG_MAKE(ino, pgoff));
+		if (slot == -EAGAIN)
+			continue;
+		if (slot < 0)
+			break;
+		start_fill(info, entry, slot, pgoff);
 	}
-	return 0;
 }
 
-int daxfs_pcache_init(struct daxfs_info *info, const char *backing_path)
+/* Every slot for @tag is in use, so get one free */
+static int make_room(struct daxfs_info *info, u64 tag, int *tries)
 {
-	struct daxfs_pcache *pc;
-	u64 pcache_offset = le64_to_cpu(info->super->pcache_offset);
-	struct daxfs_pcache_header *hdr;
+	u64 first = tag_set(info, tag) * DAXFS_SET_SLOTS;
+	bool dropped = false, dirty = false;
+	u64 slot;
 
-	if (!pcache_offset)
+	for (slot = first; slot < first + DAXFS_SET_SLOTS; slot++) {
+		u64 state;
+
+		if (DAXFS_PIN_READERS(daxfs_load32(slot_pins(info, slot) +
+						   info->idx)) ||
+		    DAXFS_PIN_WRITERS(daxfs_load32(slot_pins(info, slot) +
+						   info->idx)))
+			dropped |= daxfs_unmap_slot(info, slot);
+
+		state = daxfs_load64(&daxfs_cache_slot(info, slot)->state);
+		dirty |= state & (DAXFS_SLOT_DIRTY | DAXFS_SLOT_FLUSHING);
+	}
+
+	if (fatal_signal_pending(current))
+		return -EINTR;
+	if (dirty && daxfs_storage_alive(info))
+		return daxfs_sync(info);
+	if (dropped)
 		return 0;
-
-	pc = kzalloc(sizeof(*pc), GFP_KERNEL);
-	if (!pc)
+	usleep_range(500, 1000);
+	if (!dirty && ++*tries > MAKE_ROOM_TRIES)
 		return -ENOMEM;
-
-	INIT_LIST_HEAD(&pc->backing_files);
-	pc->mem_model = info->mem_model;
-	pc->block_size = info->block_size;
-	pc->block_shift = ilog2(info->block_size);
-
-	hdr = daxfs_mem_ptr(info, pcache_offset, sizeof(*hdr));
-	if (!hdr) {
-		kfree(pc);
-		return -EINVAL;
-	}
-	if (le32_to_cpu(hdr->magic) != DAXFS_PCACHE_MAGIC) {
-		pr_err("daxfs: invalid pcache magic 0x%x\n",
-		       le32_to_cpu(hdr->magic));
-		kfree(pc);
-		return -EINVAL;
-	}
-
-	if (le32_to_cpu(hdr->version) != DAXFS_PCACHE_VERSION) {
-		pr_err("daxfs: unsupported pcache version %u (expected %u)\n",
-		       le32_to_cpu(hdr->version), DAXFS_PCACHE_VERSION);
-		kfree(pc);
-		return -EINVAL;
-	}
-
-	pc->header = hdr;
-	/* Read layout from main superblock */
-	pc->slot_count = le32_to_cpu(info->super->pcache_slot_count);
-	pc->hash_mask = pc->slot_count - 1;
-	pc->slots = daxfs_mem_ptr(info,
-		pcache_offset + le64_to_cpu(hdr->slot_meta_offset),
-		(u64)pc->slot_count * sizeof(*pc->slots));
-	pc->data = daxfs_mem_ptr(info,
-		pcache_offset + le64_to_cpu(hdr->slot_data_offset),
-		(u64)pc->slot_count * info->block_size);
-	if (!pc->slots || !pc->data) {
-		kfree(pc);
-		return -EINVAL;
-	}
-
-	info->pcache = pc;
-
-	/*
-	 * Split mode: register each regular-file base inode against
-	 * the single backing file so pcache_find_backing() can look
-	 * up the file by real inode number.
-	 */
-	if (backing_path) {
-		struct file *f;
-		int ret;
-
-		f = filp_open(backing_path, O_RDONLY | O_LARGEFILE, 0);
-		if (IS_ERR(f)) {
-			int err = PTR_ERR(f);
-
-			pr_err("daxfs: failed to open backing file '%s': %d\n",
-			       backing_path, err);
-			info->pcache = NULL;
-			kfree(pc);
-			return err;
-		}
-
-		ret = pcache_register_base_inodes(info, f);
-		fput(f);
-		if (ret) {
-			daxfs_pcache_exit(info);
-			return ret;
-		}
-
-		/* Start fill kthread */
-		pc->fill_thread = kthread_run(daxfs_pcache_fill_thread, pc,
-					      "daxfs-pcache");
-		if (IS_ERR(pc->fill_thread)) {
-			int err = PTR_ERR(pc->fill_thread);
-
-			pr_err("daxfs: failed to start pcache fill thread: %d\n",
-			       err);
-			pc->fill_thread = NULL;
-			daxfs_pcache_exit(info);
-			return err;
-		}
-
-		pr_info("daxfs: pcache initialized with %u slots, backing=%s\n",
-			pc->slot_count, backing_path);
-	} else {
-		pr_info("daxfs: pcache initialized with %u slots (spawn, no backing)\n",
-			pc->slot_count);
-	}
-
 	return 0;
 }
 
-void daxfs_pcache_exit(struct daxfs_info *info)
+/*
+ * Get the page at @pgoff and pin it. Waits while the page is read from the
+ * host, for as long as it takes to get a storage participant, unless the
+ * caller is killed. Do not call this with an inode locked: the flush that may
+ * be needed to make room takes inode locks as well.
+ */
+s64 daxfs_cache_get(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		    u64 pgoff, unsigned int flags)
 {
-	struct daxfs_pcache *pc = info->pcache;
-	struct daxfs_pcache_backing *b, *tmp;
+	u64 tag = DAXFS_TAG_MAKE(le64_to_cpu(entry->ino), pgoff);
+	bool write = flags & DAXFS_GET_WRITE;
+	bool waited = false;
+	unsigned int waits = 0;
+	int tries = 0, ret;
+	s64 slot;
 
-	if (!pc)
+	if (pgoff > DAXFS_MAX_PGOFF)
+		return -EFBIG;
+
+	for (;;) {
+		struct daxfs_slot *s;
+		u64 state;
+
+		if (unlikely(daxfs_fenced(info)))
+			return -EIO;
+		slot = find_slot(info, tag);
+		if (slot < 0)
+			goto claim;
+
+		s = daxfs_cache_slot(info, slot);
+		pin_slot(info, slot, write);
+		if (likely(slot_has_page(s, tag))) {
+			if (!(daxfs_load64(&s->state) & DAXFS_SLOT_ACCESSED))
+				daxfs_change64(&s->state, 0,
+					       DAXFS_SLOT_ACCESSED);
+			return slot;
+		}
+		daxfs_cache_put(info, slot, write);
+
+		state = DAXFS_SLOT_STATE(daxfs_load64(&s->state));
+		if (state == DAXFS_SLOT_FAILED) {
+			if (waited)
+				return -EIO;
+			goto claim;
+		}
+		if (state == DAXFS_SLOT_PENDING)
+			request_fill(info, slot);
+		if (state == DAXFS_SLOT_PENDING ||
+		    state == DAXFS_SLOT_FILLING) {
+			waited = true;
+			if (fatal_signal_pending(current))
+				return -EINTR;
+			if (waits++ < 20)
+				usleep_range(20, 50);
+			else
+				usleep_range(500, 1000);
+		} else {
+			cpu_relax();
+		}
+		continue;
+claim:
+		slot = claim_slot(info, tag);
+		if (slot == -EAGAIN)
+			continue;
+		if (slot == -ENOSPC) {
+			if (flags & DAXFS_GET_NOWAIT)
+				return -EAGAIN;
+			ret = make_room(info, tag, &tries);
+			if (ret)
+				return ret;
+			continue;
+		}
+		if (slot < 0)
+			return slot;
+		if (start_fill(info, entry, slot, pgoff)) {
+			waited = true;
+			if (!write)
+				read_ahead(info, entry, pgoff + 1);
+		}
+	}
+}
+
+static void zero_slot(struct daxfs_info *info, u64 slot, u64 tag, u32 from,
+		      u32 to)
+{
+	struct daxfs_slot *s = daxfs_cache_slot(info, slot);
+
+	for (;;) {
+		u64 state;
+
+		pin_slot(info, slot, false);
+		if (slot_has_page(s, tag)) {
+			memset(daxfs_cache_data(info, slot) + from, 0,
+			       to - from);
+			daxfs_cache_put(info, slot, false);
+			return;
+		}
+		daxfs_cache_put(info, slot, false);
+
+		state = daxfs_load64(&s->state);
+		if (daxfs_load64(&s->tag) != tag)
+			return;
+		switch (DAXFS_SLOT_STATE(state)) {
+		case DAXFS_SLOT_FREE:
+		case DAXFS_SLOT_FAILED:
+			return;
+		case DAXFS_SLOT_PENDING:
+		case DAXFS_SLOT_FILLING:
+			/* Whoever fills it has to look at host_valid again */
+			if (daxfs_cas64(&s->state, state,
+					state | DAXFS_SLOT_REDO) == state)
+				return;
+		}
+		cpu_relax();
+	}
+}
+
+/*
+ * Zero what the cache has of a file from @from to @to. Pages that are not
+ * cached are not touched: host_valid keeps old data on the host from coming
+ * back. The inode must be locked.
+ */
+void daxfs_cache_zero(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		      u64 from, u64 to)
+{
+	u64 ino = le64_to_cpu(entry->ino);
+	u64 first = from >> PAGE_SHIFT, last = (to - 1) >> PAGE_SHIFT;
+	u64 i, count;
+	bool by_slot;
+
+	if (from >= to)
 		return;
 
-	if (pc->fill_thread) {
-		kthread_stop(pc->fill_thread);
-		pc->fill_thread = NULL;
-	}
+	/* A sparse file can have far more pages than there are slots */
+	by_slot = last - first >= daxfs_slot_count(info);
+	count = by_slot ? daxfs_slot_count(info) : last - first + 1;
 
-	list_for_each_entry_safe(b, tmp, &pc->backing_files, list) {
-		if (b->file)
-			fput(b->file);
-		list_del(&b->list);
-		kfree(b);
-	}
+	for (i = 0; i < count; i++) {
+		u64 tag, pgoff, start;
+		s64 slot;
 
-	/* backing_array holds duplicate refs; drop them */
-	if (pc->backing_array) {
-		u32 i;
-
-		for (i = 0; i < pc->backing_array_size; i++) {
-			if (pc->backing_array[i])
-				fput(pc->backing_array[i]);
+		if (!(i % 1024))
+			cond_resched();
+		if (by_slot) {
+			slot = i;
+			tag = daxfs_load64(&daxfs_cache_slot(info, i)->tag);
+			pgoff = DAXFS_TAG_PGOFF(tag);
+			if (DAXFS_TAG_INO(tag) != ino || pgoff < first ||
+			    pgoff > last)
+				continue;
+		} else {
+			pgoff = first + i;
+			tag = DAXFS_TAG_MAKE(ino, pgoff);
+			slot = find_slot(info, tag);
+			if (slot < 0)
+				continue;
 		}
-		kfree(pc->backing_array);
+		start = pgoff << PAGE_SHIFT;
+		zero_slot(info, slot, tag, from > start ? from - start : 0,
+			  min_t(u64, to - start, PAGE_SIZE));
+	}
+}
+
+/*
+ * Forget a page of a deleted inode, before its number is used again. Returns
+ * false if the page is still in use.
+ */
+bool daxfs_cache_drop(struct daxfs_info *info, u64 slot, u64 tag)
+{
+	struct daxfs_slot *s = daxfs_cache_slot(info, slot);
+	__le64 *lock = &info->sets[slot / DAXFS_SET_SLOTS].lock;
+	bool dropped = true;
+
+	if (daxfs_lock(info, lock))
+		return false;
+	if (daxfs_load64(&s->tag) == tag &&
+	    DAXFS_SLOT_STATE(daxfs_load64(&s->state)) != DAXFS_SLOT_FREE) {
+		daxfs_change64(&s->state, DAXFS_SLOT_DIRTY, 0);
+		dropped = take_slot(info, slot);
+		if (dropped) {
+			daxfs_store64(&s->tag, 0);
+			daxfs_change64(&s->state, ~0ULL, DAXFS_SLOT_FREE);
+		}
+	}
+	daxfs_unlock(info, lock);
+	return dropped;
+}
+
+/* Take back what the dead participant @id had of the cache */
+void daxfs_cache_recover(struct daxfs_info *info, u64 id)
+{
+	u32 idx = DAXFS_ID_IDX(id);
+	bool storage = daxfs_load64(&info->super->storage) == id;
+	u64 slot;
+	u32 i;
+
+	for (slot = 0; slot < daxfs_slot_count(info); slot++) {
+		struct daxfs_slot *s = daxfs_cache_slot(info, slot);
+		__le32 *pins = slot_pins(info, slot) + idx;
+		u64 state = daxfs_load64(&s->state);
+		bool mine = (state & DAXFS_SLOT_OWNER_MASK) ==
+			    DAXFS_SLOT_OWNER(idx);
+
+		if (!(slot % 1024))
+			cond_resched();
+
+		if (mine && DAXFS_SLOT_STATE(state) == DAXFS_SLOT_FILLING)
+			daxfs_change64(&s->state, ~0ULL, DAXFS_SLOT_FREE);
+		if (mine && DAXFS_SLOT_STATE(state) == DAXFS_SLOT_EVICTING)
+			slot_set_state(s, DAXFS_SLOT_VALID);
+		if (storage && (state & DAXFS_SLOT_FLUSHING))
+			daxfs_change64(&s->state, DAXFS_SLOT_FLUSHING,
+				       DAXFS_SLOT_DIRTY);
+
+		if (!daxfs_load32(pins))
+			continue;
+		state = DAXFS_SLOT_STATE(daxfs_load64(&s->state));
+		if (DAXFS_PIN_WRITERS(daxfs_load32(pins)) &&
+		    (state == DAXFS_SLOT_VALID || state == DAXFS_SLOT_EVICTING))
+			daxfs_cache_dirty(info, slot);
+		smp_mb();
+		daxfs_store32(pins, 0);
 	}
 
-	info->pcache = NULL;
-	kfree(pc);
+	for (i = 0; i < info->set_count; i++)
+		daxfs_cas64(&info->sets[i].lock, id, 0);
 }
