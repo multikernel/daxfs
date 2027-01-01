@@ -68,15 +68,6 @@ int daxfs_mem_init_dmabuf(struct daxfs_info *info, struct file *dmabuf_file)
 	info->size = dmabuf->size;
 	info->phys_addr = daxfs_dmabuf_phys(info);
 
-	/*
-	 * dma-buf / dma_heap memory is cache-coherent within this host, so the
-	 * default COHERENT backend is correct. A CXL device source will select
-	 * DAXFS_MEM_CXL3 here in phase 2; an explicit mem_model= override (set
-	 * before mapping) is left untouched, so do not assign here.
-	 */
-	pr_info("daxfs: coherence backend = %s\n",
-		info->mem_model == DAXFS_MEM_CXL3 ? "cxl3" : "coherent");
-
 	return 0;
 }
 
@@ -91,6 +82,10 @@ int daxfs_mem_init_dmabuf(struct daxfs_info *info, struct file *dmabuf_file)
 int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
 			size_t size)
 {
+	if (!PAGE_ALIGNED(phys_addr)) {
+		pr_err("daxfs: %pa is not page aligned\n", &phys_addr);
+		return -EINVAL;
+	}
 	info->phys_addr = phys_addr;
 	info->size = size;
 
@@ -100,10 +95,6 @@ int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
 		       &phys_addr, size);
 		return -ENOMEM;
 	}
-
-	/* WB-mapped physical memory is coherent within this host (see dmabuf). */
-	pr_info("daxfs: coherence backend = %s\n",
-		info->mem_model == DAXFS_MEM_CXL3 ? "cxl3" : "coherent");
 
 	return 0;
 }
@@ -135,7 +126,7 @@ void daxfs_mem_exit(struct daxfs_info *info)
  */
 void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset, size_t len)
 {
-	if (!daxfs_valid_offset(info, offset, len))
+	if (offset > info->size || len > info->size - offset)
 		return NULL;
 	return info->mem + offset;
 }
@@ -189,20 +180,6 @@ size_t daxfs_copy_from_iter(struct daxfs_info *info, void *dst, size_t len,
 }
 
 /**
- * daxfs_mem_offset - Convert pointer to offset
- * @info: filesystem info structure
- * @ptr: pointer within DAX region
- *
- * Returns byte offset, or -1 if pointer is outside the region.
- */
-u64 daxfs_mem_offset(struct daxfs_info *info, void *ptr)
-{
-	if (ptr < info->mem || ptr >= info->mem + info->size)
-		return (u64)-1;
-	return ptr - info->mem;
-}
-
-/**
  * daxfs_mem_phys - Get physical address for offset
  * @info: filesystem info structure
  * @offset: byte offset from start of DAX region
@@ -233,27 +210,4 @@ phys_addr_t daxfs_mem_phys(struct daxfs_info *info, u64 offset)
 
 	/* Direct-mapped memory */
 	return virt_to_phys(ptr);
-}
-
-/**
- * daxfs_mem_sync - Ensure writes are visible
- * @info: filesystem info structure
- * @ptr: pointer to start of region to sync
- * @size: size of region to sync in bytes
- */
-void daxfs_mem_sync(struct daxfs_info *info, void *ptr, size_t size)
-{
-	(void)info;
-
-	if (!ptr || !size)
-		return;
-
-	/*
-	 * Ensure all prior stores are globally visible. On platforms
-	 * with ADR/eADR, this is sufficient for persistence. On
-	 * platforms without hardware persistence guarantees, explicit
-	 * cache line flushes (clflush/clwb) would be needed per
-	 * cache line — not yet implemented.
-	 */
-	smp_wmb();
 }

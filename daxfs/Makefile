@@ -3,7 +3,8 @@
 ifneq ($(KERNELRELEASE),)
 
 obj-m := daxfs.o
-daxfs-y := super.o inode.o dir.o file.o dax_mem.o validate.o pcache.o overlay.o
+daxfs-y := super.o validate.o dax_mem.o tree.o participant.o cache.o host.o \
+	   inode.o dir.o file.o
 ccflags-y += -I$(src)/../include
 
 else
