@@ -187,18 +187,11 @@ void daxfs_prune_unlinked(struct super_block *sb)
 
 	spin_lock(&sb->s_inode_list_lock);
 	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
-		struct daxfs_inode_entry *entry;
+		struct daxfs_inode_entry *entry = DAXFS_I(inode)->entry;
 
-		spin_lock(&inode->i_lock);
-		entry = DAXFS_I(inode)->entry;
-		if ((inode_state_read_once(inode) &
-		     (I_NEW | I_FREEING | I_WILL_FREE)) ||
-		    !entry || daxfs_load32(&entry->nlink)) {
-			spin_unlock(&inode->i_lock);
+		if ((inode_state_read_once(inode) & I_NEW) || !entry ||
+		    daxfs_load32(&entry->nlink) || !igrab(inode))
 			continue;
-		}
-		__iget(inode);
-		spin_unlock(&inode->i_lock);
 		spin_unlock(&sb->s_inode_list_lock);
 
 		d_prune_aliases(inode);
