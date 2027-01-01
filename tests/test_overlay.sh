@@ -291,6 +291,23 @@ test_static_overlay_options() {
     pass "Overlay options of images without a backing file"
 }
 
+test_static_short_read() {
+    run_test "mkdaxfs fails if a source file cannot be read"
+
+    # sysfs files claim to be a page long, but hold less
+    if "$MKDAXFS" -d /sys/devices/virtual/net/lo/statistics \
+            -o "$TEST_DIR/short.daxfs" > /dev/null 2> "$TEST_DIR/short.err"; then
+        fail "Short read" "mkdaxfs succeeded"
+        return
+    fi
+    if ! grep -q "short read" "$TEST_DIR/short.err"; then
+        fail "Short read" "Unexpected error: $(cat "$TEST_DIR/short.err")"
+        return
+    fi
+
+    pass "mkdaxfs fails if a source file cannot be read"
+}
+
 #
 # Split mode tests (overlay + pcache)
 #
@@ -1538,6 +1555,7 @@ main() {
     test_static_readonly
     test_static_overlay
     test_static_overlay_options
+    test_static_short_read
 
     # Split mode tests (overlay + pcache)
     setup_split
