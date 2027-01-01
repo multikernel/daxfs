@@ -149,7 +149,7 @@ static const struct {
 	const char *what;
 	void (*change)(struct region *r);
 	int mounts;
-	int names;		/* -1 if all that matters is that it ends */
+	int names;
 } cases[] = {
 	{ "intact",		no_change,	   1, 1 },
 	{ "no participants",	no_participants,   0, 0 },
@@ -166,7 +166,7 @@ static const struct {
 	{ "long name",		long_name,	   1, 0 },
 	{ "name outside",	name_outside,	   1, 0 },
 	{ "wrong type",		wrong_type,	   1, 0 },
-	{ "name loop",		name_loop,	   1, -1 },
+	{ "name loop",		name_loop,	   1, 1 },
 };
 
 static int check(unsigned int i)
@@ -199,8 +199,7 @@ static int check(unsigned int i)
 			die("umount");
 	}
 
-	if (mounted == cases[i].mounts &&
-	    (cases[i].names < 0 || names == cases[i].names))
+	if (mounted == cases[i].mounts && names == cases[i].names)
 		return 0;
 	printf("%s: %s, %d names\n", cases[i].what,
 	       mounted ? "mounted" : "not mounted", names);

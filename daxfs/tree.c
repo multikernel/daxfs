@@ -9,7 +9,6 @@
  */
 
 #include <linux/fs.h>
-#include <linux/math64.h>
 #include "daxfs.h"
 
 /* No intact chain of entries with the same key is longer */
@@ -389,10 +388,17 @@ struct daxfs_dirent_entry *daxfs_tree_next_dirent(struct daxfs_info *info,
 	}
 }
 
-/* A walk of a list that gets this far is going in circles */
-static u64 max_dirents(struct daxfs_info *info)
+/*
+ * Returns the entry after @ref in the list of a directory. Names are added to
+ * the head with the directory locked, from a pool that only grows, so each
+ * entry is at a lower offset than the one before. Anything else is corrupt,
+ * and could go in circles.
+ */
+static u64 next_in_dir(const struct daxfs_dirent_entry *de, u64 ref)
 {
-	return div_u64(info->pool_size, sizeof(struct daxfs_dirent_entry));
+	u64 next = daxfs_observe64(&de->dir_next);
+
+	return next < ref ? next : U64_MAX;
 }
 
 /* @dir must be locked for the answer to last */
@@ -400,16 +406,14 @@ bool daxfs_tree_dir_empty(struct daxfs_info *info,
 			  struct daxfs_inode_entry *dir)
 {
 	u64 ref = daxfs_observe64(&dir->children);
-	u64 limit = max_dirents(info);
 
-	while (ref && limit--) {
+	while (ref) {
 		struct daxfs_dirent_entry *de = daxfs_tree_dirent_ref(info, ref);
 
-		if (!de)
-			break;
-		if (daxfs_load64(&de->child))
+		if (!de || daxfs_load64(&de->child))
 			return false;
-		ref = daxfs_observe64(&de->dir_next);
+		ref = next_in_dir(de, ref);
+		cond_resched();
 	}
 	return true;
 }
@@ -423,10 +427,9 @@ int daxfs_tree_iterate(struct daxfs_info *info, struct daxfs_inode_entry *dir,
 		       struct dir_context *ctx)
 {
 	u64 ref = daxfs_observe64(&dir->children);
-	u64 limit = max_dirents(info);
 	bool found = ctx->pos <= 2;
 
-	while (ref && limit--) {
+	while (ref) {
 		struct daxfs_dirent_entry *de = daxfs_tree_dirent_ref(info, ref);
 		loff_t pos = 3 + DAXFS_REF_OFF(ref);
 		u64 child;
@@ -436,7 +439,7 @@ int daxfs_tree_iterate(struct daxfs_info *info, struct daxfs_inode_entry *dir,
 		if (!found) {
 			/* The position may come from lseek(), so look for it */
 			found = ctx->pos == pos;
-			ref = daxfs_observe64(&de->dir_next);
+			ref = next_in_dir(de, ref);
 			continue;
 		}
 
@@ -446,7 +449,7 @@ int daxfs_tree_iterate(struct daxfs_info *info, struct daxfs_inode_entry *dir,
 				       fs_umode_to_dtype(DAXFS_CHILD_MODE(child))))
 			return 0;
 		ctx->pos = pos;
-		ref = daxfs_observe64(&de->dir_next);
+		ref = next_in_dir(de, ref);
 	}
 	return 0;
 }
