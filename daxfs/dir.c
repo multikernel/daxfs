@@ -91,10 +91,12 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
 	struct daxfs_dirent_entry *de;
 	struct inode *inode;
 	u64 child;
+	int idx;
 
 	if (dentry->d_name.len > DAXFS_NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
 
+	idx = srcu_read_lock(&info->srcu);
 	do {
 		de = daxfs_tree_lookup(info, dir->i_ino, dentry->d_name.name,
 				       dentry->d_name.len);
@@ -103,6 +105,7 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
 		/* If the inode is gone, the name is or will be as well */
 	} while (inode == ERR_PTR(-ESTALE) &&
 		 daxfs_load64(&de->child) != child);
+	srcu_read_unlock(&info->srcu, idx);
 
 	return d_splice_alias(inode, dentry);
 }
@@ -111,14 +114,14 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
  * Make a new inode and give it a name. The inode is locked until the name
  * points to it, so that recovery looks at it if this kernel dies.
  */
-static int new_inode_at(struct inode *dir, struct dentry *dentry, umode_t mode,
-			const char *target)
+static int try_new_inode(struct inode *dir, struct dentry *dentry, umode_t mode,
+			 const char *target, unsigned long deadline)
 {
 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
 	struct daxfs_inode_entry *parent = DAXFS_I(dir)->entry, *entry;
 	struct daxfs_dirent_entry *de;
 	struct inode *inode;
-	int ret;
+	int ret, idx;
 
 	if (dentry->d_name.len > DAXFS_NAME_MAX)
 		return -ENAMETOOLONG;
@@ -128,8 +131,8 @@ static int new_inode_at(struct inode *dir, struct dentry *dentry, umode_t mode,
 	if (unlikely(daxfs_fenced(info)))
 		return -EIO;
 	entry = daxfs_tree_alloc_inode(info);
-	/* A flush makes the inodes of deleted files available again */
-	if (entry == ERR_PTR(-ENOSPC) && !daxfs_sync(info))
+	while (entry == ERR_PTR(-ENOSPC) &&
+	       daxfs_wait_reclaim(info, &info->super->free_inode, deadline))
 		entry = daxfs_tree_alloc_inode(info);
 	if (IS_ERR(entry))
 		return PTR_ERR(entry);
@@ -158,6 +161,7 @@ static int new_inode_at(struct inode *dir, struct dentry *dentry, umode_t mode,
 	ret = daxfs_lock(info, &parent->lock);
 	if (ret)
 		goto fail_inode;
+	idx = srcu_read_lock(&info->srcu);
 	if (!daxfs_load32(&parent->nlink)) {
 		ret = -ENOENT;
 		goto fail_locked;
@@ -181,6 +185,7 @@ static int new_inode_at(struct inode *dir, struct dentry *dentry, umode_t mode,
 	daxfs_publish64(&de->child, daxfs_entry_child(entry));
 	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 	daxfs_entry_changed(entry);
+	srcu_read_unlock(&info->srcu, idx);
 	daxfs_unlock(info, &parent->lock);
 	daxfs_unlock(info, &entry->lock);
 	d_instantiate(dentry, inode);
@@ -190,6 +195,7 @@ static int new_inode_at(struct inode *dir, struct dentry *dentry, umode_t mode,
 	return 0;
 
 fail_locked:
+	srcu_read_unlock(&info->srcu, idx);
 	daxfs_unlock(info, &parent->lock);
 fail_inode:
 	daxfs_store32(&entry->nlink, 0);
@@ -201,6 +207,20 @@ fail:
 	daxfs_store32(&entry->nlink, 0);
 	daxfs_unlock(info, &entry->lock);
 	return ret;
+}
+
+static int new_inode_at(struct inode *dir, struct dentry *dentry, umode_t mode,
+			const char *target)
+{
+	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
+	unsigned long deadline = jiffies + DAXFS_RECLAIM_TIMEOUT;
+	int ret;
+
+	do {
+		ret = try_new_inode(dir, dentry, mode, target, deadline);
+	} while (ret == -EAGAIN &&
+		 daxfs_wait_reclaim(info, &info->super->free_name, deadline));
+	return ret == -EAGAIN ? -ENOSPC : ret;
 }
 
 static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
@@ -262,12 +282,13 @@ static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 		inode_entry(dir), inode_entry(inode),
 	};
 	struct daxfs_dirent_entry *de;
-	int ret;
+	int ret, idx;
 
 	ret = daxfs_lock_inodes(info, locks, ARRAY_SIZE(locks));
 	if (ret)
 		return ret;
 
+	idx = srcu_read_lock(&info->srcu);
 	de = daxfs_tree_lookup(info, dir->i_ino, dentry->d_name.name,
 			       dentry->d_name.len);
 	ret = de ? name_changed(daxfs_load64(&de->child),
@@ -281,6 +302,7 @@ static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 		drop_link(info, inode);
 		daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 	}
+	srcu_read_unlock(&info->srcu, idx);
 
 	daxfs_unlock_inodes(info, locks, ARRAY_SIZE(locks));
 	daxfs_refresh_inode(inode);
@@ -296,9 +318,9 @@ static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
  * At no time is a new name that exists missing. Programs commit a file by
  * renaming it over the last version, and rely on this.
  */
-static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
-			struct dentry *old_dentry, struct inode *new_dir,
-			struct dentry *new_dentry, unsigned int flags)
+static int try_rename(struct inode *old_dir, struct dentry *old_dentry,
+		      struct inode *new_dir, struct dentry *new_dentry,
+		      unsigned int flags)
 {
 	struct daxfs_info *info = DAXFS_SB(old_dir->i_sb);
 	struct inode *inode = d_inode(old_dentry);
@@ -392,14 +414,36 @@ out_unlock:
 	return ret;
 }
 
+static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
+			struct dentry *old_dentry, struct inode *new_dir,
+			struct dentry *new_dentry, unsigned int flags)
+{
+	struct daxfs_info *info = DAXFS_SB(old_dir->i_sb);
+	unsigned long deadline = jiffies + DAXFS_RECLAIM_TIMEOUT;
+	int ret, idx;
+
+	do {
+		idx = srcu_read_lock(&info->srcu);
+		ret = try_rename(old_dir, old_dentry, new_dir, new_dentry,
+				 flags);
+		srcu_read_unlock(&info->srcu, idx);
+	} while (ret == -EAGAIN &&
+		 daxfs_wait_reclaim(info, &info->super->free_name, deadline));
+	return ret == -EAGAIN ? -ENOSPC : ret;
+}
+
 static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
+	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
+	int ret, idx;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
-	return daxfs_tree_iterate(DAXFS_SB(dir->i_sb), DAXFS_I(dir)->entry,
-				  ctx);
+	idx = srcu_read_lock(&info->srcu);
+	ret = daxfs_tree_iterate(info, DAXFS_I(dir)->entry, ctx);
+	srcu_read_unlock(&info->srcu, idx);
+	return ret;
 }
 
 const struct inode_operations daxfs_dir_inode_ops = {
@@ -433,6 +477,7 @@ static int daxfs_d_revalidate_common(struct inode *dir,
 	struct inode *inode;
 	unsigned long seq;
 	u64 child, want;
+	int idx;
 
 	if (READ_ONCE(dentry->d_parent) == dentry)
 		return 1;
@@ -482,8 +527,10 @@ retry:
 		return 0;
 	}
 
+	idx = srcu_read_lock(&info->srcu);
 	de = daxfs_tree_lookup(info, dir->i_ino, name->name, name->len);
 	child = de ? daxfs_observe64(&de->child) : DAXFS_CHILD_NONE;
+	srcu_read_unlock(&info->srcu, idx);
 	want = inode ? DAXFS_CHILD_MAKE(inode->i_mode, inode->i_generation,
 					inode->i_ino) : DAXFS_CHILD_NONE;
 	if (child == want)

@@ -348,8 +348,8 @@ static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 		return -1;
 	}
 
-	/* One for each inode and name, and half of them stay free */
-	while (buckets < room * 4)
+	/* One for each inode and name */
+	while (buckets < room * 2)
 		buckets *= 2;
 	if (buckets > 1ULL << 31) {
 		fprintf(stderr, "Error: too many inodes\n");
@@ -409,26 +409,11 @@ static void hash_insert(struct daxfs_super *super, uint64_t key, uint64_t ref)
 	struct daxfs_bucket *buckets = (void *)((char *)super +
 					le64toh(super->bucket_offset));
 	uint32_t mask = le32toh(super->bucket_count) - 1;
-	uint32_t i = (uint32_t)daxfs_hash(key) & mask;
-	struct daxfs_dirent_entry *de;
-	uint64_t pos;
+	struct daxfs_bucket *b = &buckets[(uint32_t)daxfs_hash(key) & mask];
+	struct daxfs_node *node = pool_ptr(super, ref);
 
-	while (buckets[i].state_key &&
-	       buckets[i].state_key != htole64(DAXFS_BUCKET_MAKE(key)))
-		i = (i + 1) & mask;
-	buckets[i].state_key = htole64(DAXFS_BUCKET_MAKE(key));
-	if (!buckets[i].value) {
-		buckets[i].value = htole64(ref);
-		return;
-	}
-
-	/* Another name has the same key */
-	for (pos = le64toh(buckets[i].value); ; pos = le64toh(de->next)) {
-		de = pool_ptr(super, pos);
-		if (!de->next)
-			break;
-	}
-	de->next = htole64(ref);
+	node->next = b->head;
+	b->head = htole64(ref);
 }
 
 static uint64_t encode_time(const struct timespec *ts)

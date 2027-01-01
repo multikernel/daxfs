@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Check that a file is found behind more than a million deleted ones.
+ * Check that a file is found after more than a million others were deleted.
  *
  * Usage: test_large_dir MOUNTPOINT
  *
- * Deleted names stay on the list of their directory, and new ones go to its
- * head, so the first file ends up last.
+ * This is more than there is room for, so their names have to be used again.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -48,7 +47,7 @@ int main(int argc, char **argv)
 		die(argv[1]);
 	create("first");
 
-	/* A file that moves on uses up names, but no inodes */
+	/* A file that moves on needs names, but no inodes */
 	create(name);
 	for (i = 1; i < NAMES; i++) {
 		snprintf(next, sizeof(next), "%d", i);
