@@ -360,7 +360,7 @@ t_large_dir() {
 }
 
 t_corrupt() {
-    unmount_all && "$SCRIPT_DIR/test_corrupt" "$HEAP_DEV" "$MNT"
+    unmount_all && timeout 60 "$SCRIPT_DIR/test_corrupt" "$HEAP_DEV" "$MNT"
 }
 
 #
@@ -379,7 +379,14 @@ t_peer_keeps_open() {
     echo mine > "$PEER/held" && exec 3< "$PEER/held" && rm "$MNT/held" &&
         sync -f "$MNT" && sync -f "$MNT" && same "$(cat <&3)" mine || return 1
     exec 3<&-
-    sync -f "$MNT" && same "$(ls -A "$SRC/.daxfs")" ""
+    # The peer only notices every few seconds that the name is gone
+    for _ in $(seq 15); do
+        sync -f "$MNT"
+        [ -n "$(ls -A "$SRC/.daxfs")" ] || return 0
+        sleep 1
+    done
+    echo "still in .daxfs"
+    return 1
 }
 
 t_peers_race() {
