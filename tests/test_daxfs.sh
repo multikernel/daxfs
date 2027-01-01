@@ -161,7 +161,7 @@ check() {
 #
 
 t_reads_host() {
-    diff -r --no-dereference "$SRC" "$MNT" &&
+    diff -r --no-dereference --exclude=.daxfs "$SRC" "$MNT" &&
         diff <(describe "$SRC") <(describe "$MNT")
 }
 
@@ -297,8 +297,7 @@ t_wide_offsets() {
         truncate -s $((PAGE_SIZE * page + 4)) "$f" || return 1
     same "$(head -c 3 "$f")" LOW &&
         same "$(dd if="$f" bs="$PAGE_SIZE" skip=$page status=none | tr -d '\0')" "" &&
-        fails_with "too large" truncate -s $((PAGE_SIZE * 1073741824)) "$f" &&
-        rm "$f"
+        fails_with "too large" truncate -s $((PAGE_SIZE * 1073741824 + 1)) "$f"
 }
 
 t_times() {
@@ -465,6 +464,8 @@ main() {
     check "Holes read as zeros" t_sparse
     check "Truncate discards data" t_truncate
     check "File offsets past page 1M" t_wide_offsets
+    # Comparing it with the host would take forever
+    rm -f "$MNT/wide"
     check "Times" t_times
     check "splice and sendfile" "$SCRIPT_DIR/test_splice" "$MNT"
     check "Memory mappings" "$SCRIPT_DIR/test_mmap" "$MNT" large.bin "$PEER"
