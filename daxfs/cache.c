@@ -146,6 +146,35 @@ static bool take_slot(struct daxfs_info *info, u64 slot)
 }
 
 /*
+ * Evict a page of a locked set with the clock algorithm: a page that was used
+ * since the hand last came by gets another round. Returns -ENOSPC if all are
+ * in use.
+ */
+static s64 evict_slot(struct daxfs_info *info, u64 set)
+{
+	u32 hand = le32_to_cpu(info->sets[set].hand) % DAXFS_SET_SLOTS;
+	int i;
+
+	for (i = 0; i < 3 * DAXFS_SET_SLOTS; i++) {
+		u64 slot = set * DAXFS_SET_SLOTS + hand;
+		struct daxfs_slot *s = daxfs_cache_slot(info, slot);
+
+		hand = (hand + 1) % DAXFS_SET_SLOTS;
+		/* Others may use the pages all the time, so not forever */
+		if (i < 2 * DAXFS_SET_SLOTS &&
+		    (daxfs_load64(&s->state) & DAXFS_SLOT_ACCESSED)) {
+			daxfs_change64(&s->state, DAXFS_SLOT_ACCESSED, 0);
+			continue;
+		}
+		if (take_slot(info, slot)) {
+			info->sets[set].hand = cpu_to_le32(hand);
+			return slot;
+		}
+	}
+	return -ENOSPC;
+}
+
+/*
  * Find a slot for @tag and mark it FILLING. Returns -EAGAIN if the page has
  * turned up in the cache, or -ENOSPC if the whole set is in use.
  */
@@ -153,7 +182,6 @@ static s64 claim_slot(struct daxfs_info *info, u64 tag)
 {
 	u64 set = tag_set(info, tag), first = set * DAXFS_SET_SLOTS;
 	s64 found, ret;
-	int pass;
 	u64 slot;
 
 	ret = daxfs_lock(info, &info->sets[set].lock);
@@ -169,28 +197,20 @@ static s64 claim_slot(struct daxfs_info *info, u64 tag)
 		goto out;
 	}
 
-	/* Free slots, then pages not used of late, then any page */
-	for (pass = 0; pass < 3; pass++) {
-		for (slot = first; slot < first + DAXFS_SET_SLOTS; slot++) {
-			struct daxfs_slot *s = daxfs_cache_slot(info, slot);
-			u64 state = daxfs_load64(&s->state);
+	for (slot = first; slot < first + DAXFS_SET_SLOTS; slot++) {
+		u64 state = daxfs_load64(&daxfs_cache_slot(info, slot)->state);
 
-			if (pass == 0 &&
-			    DAXFS_SLOT_STATE(state) == DAXFS_SLOT_VALID)
-				continue;
-			if (pass == 1 && (state & DAXFS_SLOT_ACCESSED)) {
-				daxfs_change64(&s->state, DAXFS_SLOT_ACCESSED,
-					       0);
-				continue;
-			}
-			if (take_slot(info, slot)) {
-				daxfs_publish64(&s->tag, tag);
-				ret = slot;
-				goto out;
-			}
+		if (DAXFS_SLOT_STATE(state) != DAXFS_SLOT_VALID &&
+		    take_slot(info, slot)) {
+			ret = slot;
+			goto taken;
 		}
 	}
-	ret = -ENOSPC;
+	ret = evict_slot(info, set);
+	if (ret < 0)
+		goto out;
+taken:
+	daxfs_publish64(&daxfs_cache_slot(info, ret)->tag, tag);
 out:
 	daxfs_unlock(info, &info->sets[set].lock);
 	return ret;

@@ -16,7 +16,7 @@
 #define DAXFS_IOC_DECLARE_DEAD	_IOW('D', 2, __u64)
 
 #define DAXFS_SUPER_MAGIC	0x64617835	/* "dax5" */
-#define DAXFS_VERSION		11
+#define DAXFS_VERSION		12
 #define DAXFS_NAME_MAX		255
 #define DAXFS_ROOT_INO		1
 #define DAXFS_STAGE_DIR		".daxfs"
@@ -278,7 +278,8 @@ struct daxfs_slot {
 
 struct daxfs_set {
 	__le64 lock;
-	__u8   reserved[56];
+	__le32 hand;		/* Slot where the search for one to evict goes on */
+	__u8   reserved[52];
 	struct daxfs_slot slots[DAXFS_SET_SLOTS];
 };
 
