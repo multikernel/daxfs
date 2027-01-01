@@ -308,6 +308,41 @@ test_static_short_read() {
     pass "mkdaxfs fails if a source file cannot be read"
 }
 
+test_static_empty_file() {
+    run_test "mkdaxfs accepts an empty source file"
+
+    mkdir -p "$TEST_DIR/empty_src"
+    : > "$TEST_DIR/empty_src/empty"
+    if ! "$MKDAXFS" -d "$TEST_DIR/empty_src" \
+            -o "$TEST_DIR/empty.daxfs" > /dev/null 2> "$TEST_DIR/empty.err"; then
+        fail "Empty file" "Unexpected error: $(cat "$TEST_DIR/empty.err")"
+        return
+    fi
+
+    pass "mkdaxfs accepts an empty source file"
+}
+
+test_static_zero_size_virtual_file() {
+    run_test "mkdaxfs fails if a source file has data past st_size"
+
+    # procfs files report st_size 0 but return data on read
+    if [ ! -d /proc/sys/kernel/random ]; then
+        skip "procfs random directory not available"
+        return
+    fi
+    if "$MKDAXFS" -d /proc/sys/kernel/random \
+            -o "$TEST_DIR/zero.daxfs" > /dev/null 2> "$TEST_DIR/zero.err"; then
+        fail "Size mismatch" "mkdaxfs succeeded"
+        return
+    fi
+    if ! grep -q "more data than st_size" "$TEST_DIR/zero.err"; then
+        fail "Size mismatch" "Unexpected error: $(cat "$TEST_DIR/zero.err")"
+        return
+    fi
+
+    pass "mkdaxfs fails if a source file has data past st_size"
+}
+
 #
 # Split mode tests (overlay + pcache)
 #
@@ -1556,6 +1591,8 @@ main() {
     test_static_overlay
     test_static_overlay_options
     test_static_short_read
+    test_static_empty_file
+    test_static_zero_size_virtual_file
 
     # Split mode tests (overlay + pcache)
     setup_split
