@@ -483,6 +483,8 @@ static uint64_t encode_time(const struct timespec *ts)
 static int read_file(const char *path, char *buf, size_t size)
 {
 	size_t done = 0;
+	char extra;
+	ssize_t n;
 	int fd;
 
 	fd = open(path, O_RDONLY);
@@ -491,7 +493,7 @@ static int read_file(const char *path, char *buf, size_t size)
 		return -1;
 	}
 	while (done < size) {
-		ssize_t n = read(fd, buf + done, size - done);
+		n = read(fd, buf + done, size - done);
 
 		if (n <= 0) {
 			if (n < 0)
@@ -503,6 +505,26 @@ static int read_file(const char *path, char *buf, size_t size)
 			return -1;
 		}
 		done += n;
+	}
+
+	/*
+	 * Some virtual files (e.g. procfs) report st_size == 0 but still
+	 * return data on read().  A file may also have grown since stat().
+	 * The image layout is sized from st_size, so fail instead of
+	 * silently writing a truncated copy.  Read into a local variable:
+	 * buf has only room for size bytes.
+	 */
+	n = read(fd, &extra, 1);
+	if (n > 0) {
+		fprintf(stderr, "%s: more data than st_size (%zu bytes)\n",
+			path, size);
+		close(fd);
+		return -1;
+	}
+	if (n < 0) {
+		perror(path);
+		close(fd);
+		return -1;
 	}
 	close(fd);
 	return 0;
@@ -598,6 +620,22 @@ static int write_backing_file(const char *backing_path, const char *src_dir)
 	if (fd < 0) {
 		perror(backing_path);
 		return -1;
+	}
+
+	/*
+	 * Zero-length source files still have to be checked: procfs-like
+	 * files report st_size == 0 but return data on read().
+	 */
+	for (e = files_head; e; e = e->next) {
+		char fullpath[PATH_MAX * 2];
+
+		if (!S_ISREG(e->st.st_mode) || e->is_hardlink || e->st.st_size)
+			continue;
+		snprintf(fullpath, sizeof(fullpath), "%s/%s", src_dir, e->path);
+		if (read_file(fullpath, NULL, 0) < 0) {
+			close(fd);
+			return -1;
+		}
 	}
 
 	/* The mount opens the file even if there is nothing to read */
