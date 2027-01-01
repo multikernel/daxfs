@@ -61,7 +61,8 @@ struct daxfs_super {
 	__le64 data_offset;
 	__le32 bucket_count;		/* Power of 2 */
 	__le32 set_count;
-	__u8   reserved0[32];
+	__le32 max_inodes;		/* Keeps deleted ones from using up the pool */
+	__u8   reserved0[28];
 
 	__le64 pool_alloc;		/* First byte never handed out */
 	__le64 next_ino;

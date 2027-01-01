@@ -82,7 +82,7 @@ static int daxfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct daxfs_info *info = DAXFS_SB(dentry->d_sb);
 	struct daxfs_super *super = info->super;
-	u64 used = min(daxfs_load64(&super->pool_alloc), info->pool_size);
+	u64 max = le32_to_cpu(super->max_inodes);
 
 	/* Files end up on the host, so it is what limits them */
 	buf->f_type = DAXFS_SUPER_MAGIC;
@@ -90,11 +90,8 @@ static int daxfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_blocks = daxfs_load64(&super->host_blocks);
 	buf->f_bfree = daxfs_load64(&super->host_bfree);
 	buf->f_bavail = daxfs_load64(&super->host_bavail);
-	buf->f_files = daxfs_load64(&super->next_ino) - 1;
-	buf->f_ffree = div_u64(info->pool_size - used,
-			       sizeof(struct daxfs_inode_entry) +
-			       sizeof(struct daxfs_dirent_entry));
-	buf->f_files += buf->f_ffree;
+	buf->f_files = max;
+	buf->f_ffree = max - min(daxfs_load64(&super->next_ino) - 1, max);
 	buf->f_namelen = DAXFS_NAME_MAX;
 	return 0;
 }

@@ -81,6 +81,7 @@ static void fill_region(struct region *r)
 	r->super.bucket_count = htole32(BUCKETS);
 	r->super.set_count = htole32(1);
 	r->super.pool_alloc = r->super.pool_size;
+	r->super.max_inodes = htole32(2);
 	r->super.next_ino = htole64(3);
 
 	for (i = 0; i < 2; i++) {

@@ -243,6 +243,7 @@ static struct daxfs_inode_entry *pop_free_inode(struct daxfs_info *info)
 struct daxfs_inode_entry *daxfs_tree_alloc_inode(struct daxfs_info *info)
 {
 	struct daxfs_inode_entry *entry = pop_free_inode(info);
+	u32 max_inodes = le32_to_cpu(info->super->max_inodes);
 	u64 ino;
 	int ret;
 
@@ -253,11 +254,14 @@ struct daxfs_inode_entry *daxfs_tree_alloc_inode(struct daxfs_info *info)
 		return entry;
 	}
 
-	entry = pool_alloc(info, sizeof(*entry));
-	if (!entry)
+	/* Names could never get the space back */
+	if (daxfs_load64(&info->super->next_ino) > max_inodes)
 		return ERR_PTR(-ENOSPC);
 	ino = daxfs_add64(&info->super->next_ino, 1) - 1;
-	if (ino > DAXFS_MAX_INO)
+	if (ino > max_inodes)
+		return ERR_PTR(-ENOSPC);
+	entry = pool_alloc(info, sizeof(*entry));
+	if (!entry)
 		return ERR_PTR(-ENOSPC);
 
 	memset(entry, 0, sizeof(*entry));
