@@ -350,7 +350,8 @@ t_small_cache() {
 
     dd if=/dev/urandom of="$big" bs=1M count=48 status=none &&
         cp "$big" "$SRC/big" && mount_region "$SRC" -s 8M || return 1
-    cmp "$big" "$MNT/big" && cp "$big" "$MNT/copy" && cmp "$big" "$MNT/copy" &&
+    "$SCRIPT_DIR/test_evict" "$MNT/large.bin" "$MNT/big" &&
+        cmp "$big" "$MNT/big" && cp "$big" "$MNT/copy" && cmp "$big" "$MNT/copy" &&
         cmp "$big" "$MNT/big" && host_matches &&
         "$SCRIPT_DIR/test_mmap" "$MNT" large.bin
 }
