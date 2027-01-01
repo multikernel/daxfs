@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * daxfs participants: the mounts that share a region, their locks, and
+ * cleaning up after the ones that died
+ *
+ * A participant is dead once the administrator says so, or the recover mount
+ * option. A stopped heartbeat is not enough, as the kernel may only be slow,
+ * and would go on to write to what it thinks it has locked.
+ *
+ * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
+ */
+
+#include <linux/fs.h>
+#include <linux/delay.h>
+#include <linux/sched/signal.h>
+#include "daxfs.h"
+
+#define HOUSEKEEPING_INTERVAL	(5 * HZ)
+#define BEAT_TIMEOUT		(30 * HZ)
+#define KTHREAD_LOCK_TIMEOUT	(10 * HZ)
+
+static void recover_dead(struct daxfs_info *info, u64 id);
+
+static struct daxfs_participant *id_entry(struct daxfs_info *info, u64 id)
+{
+	u32 idx = DAXFS_ID_IDX(id);
+
+	return idx < info->participant_count ?
+			&info->super->participants[idx] : NULL;
+}
+
+static bool id_dead(struct daxfs_info *info, u64 id)
+{
+	struct daxfs_participant *p = id_entry(info, id);
+
+	return p && daxfs_load64(&p->id) == (id | DAXFS_ID_DEAD);
+}
+
+/* Was this mount declared dead? Then others have cleaned up after it. */
+bool daxfs_fenced(struct daxfs_info *info)
+{
+	return daxfs_load64(&info->super->participants[info->idx].id) !=
+	       info->id;
+}
+
+bool daxfs_storage_alive(struct daxfs_info *info)
+{
+	u64 id = daxfs_load64(&info->super->storage);
+	struct daxfs_participant *p = id ? id_entry(info, id) : NULL;
+
+	return p && daxfs_load64(&p->id) == id;
+}
+
+/*
+ * ============================================================================
+ * Locks
+ * ============================================================================
+ *
+ * Held for short, without waiting for data I/O or user memory. To hold more
+ * than one inode, take them with daxfs_lock_inodes(), which sorts them.
+ */
+
+int daxfs_lock(struct daxfs_info *info, __le64 *lock)
+{
+	unsigned long timeout = jiffies + KTHREAD_LOCK_TIMEOUT;
+	unsigned int spins = 0;
+	u64 owner;
+
+	/* Nobody would release it if this mount got stuck or went away */
+	if (unlikely(daxfs_fenced(info)))
+		return -EIO;
+
+	while ((owner = daxfs_cas64(lock, 0, info->id))) {
+		if (id_dead(info, owner)) {
+			recover_dead(info, owner);
+			continue;
+		}
+		if (spins++ < 100) {
+			cpu_relax();
+			continue;
+		}
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		if ((current->flags & PF_KTHREAD) &&
+		    time_after(jiffies, timeout))
+			return -ETIMEDOUT;
+		usleep_range(20, 100);
+	}
+	return 0;
+}
+
+void daxfs_unlock(struct daxfs_info *info, __le64 *lock)
+{
+	WARN_ON_ONCE(daxfs_load64(lock) != info->id && !daxfs_fenced(info));
+	daxfs_publish64(lock, 0);
+}
+
+/* @entries may contain NULL and duplicates, and is sorted on return */
+int daxfs_lock_inodes(struct daxfs_info *info,
+		      struct daxfs_inode_entry **entries, int count)
+{
+	int i, j, ret;
+
+	for (i = 1; i < count; i++)
+		for (j = i; j > 0 && entries[j] < entries[j - 1]; j--)
+			swap(entries[j], entries[j - 1]);
+
+	for (i = 0; i < count; i++) {
+		if (!entries[i] || (i && entries[i] == entries[i - 1]))
+			continue;
+		ret = daxfs_lock(info, &entries[i]->lock);
+		if (ret) {
+			daxfs_unlock_inodes(info, entries, i);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+void daxfs_unlock_inodes(struct daxfs_info *info,
+			 struct daxfs_inode_entry **entries, int count)
+{
+	while (count--)
+		if (entries[count] &&
+		    (!count || entries[count] != entries[count - 1]))
+			daxfs_unlock(info, &entries[count]->lock);
+}
+
+/*
+ * ============================================================================
+ * Recovery
+ * ============================================================================
+ *
+ * Every step can be repeated, in case the one who recovers dies as well.
+ */
+
+static u32 count_names(struct daxfs_info *info, u64 child)
+{
+	struct daxfs_tree_iter iter = {};
+	struct daxfs_dirent_entry *de;
+	u32 count = 0;
+
+	while ((de = daxfs_tree_next_dirent(info, &iter)))
+		count += daxfs_load64(&de->child) == child;
+	return count;
+}
+
+/* Finish what was going on with the names of @entry, then unlock it */
+static void recover_locked_inode(struct daxfs_info *info,
+				 struct daxfs_inode_entry *entry)
+{
+	u64 child = daxfs_entry_child(entry);
+	u64 next = daxfs_load64(&entry->next_name);
+	u32 nlink;
+
+	if (next) {
+		struct daxfs_dirent_entry *from, *to;
+
+		to = daxfs_tree_dirent_ref(info, next);
+		if (to && daxfs_load64(&to->child) == child) {
+			from = daxfs_tree_dirent_ref(info,
+						daxfs_load64(&entry->name));
+			if (from && from != to)
+				daxfs_cas64(&from->child, child,
+					    DAXFS_CHILD_NONE);
+			daxfs_publish64(&entry->name, next);
+		}
+		daxfs_publish64(&entry->next_name, DAXFS_REF_NONE);
+	}
+
+	if (le64_to_cpu(entry->ino) != DAXFS_ROOT_INO) {
+		nlink = count_names(info, child);
+		daxfs_store32(&entry->nlink, nlink);
+		if (!nlink)
+			daxfs_add64(&info->super->unlink_count, 1);
+	}
+	daxfs_store32(&entry->flags,
+		      daxfs_load32(&entry->flags) & ~DAXFS_INODE_FREE);
+	daxfs_entry_changed(entry);
+	daxfs_publish64(&entry->lock, 0);
+}
+
+/* The caller holds recover_lock, or is the only one there */
+static void recover_participant(struct daxfs_info *info, u64 id)
+{
+	u64 bit = BIT_ULL(DAXFS_ID_IDX(id));
+	struct daxfs_tree_iter iter = {};
+	struct daxfs_inode_entry *entry;
+
+	daxfs_cache_recover(info, id);
+
+	while ((entry = daxfs_tree_next_inode(info, &iter))) {
+		if (daxfs_load64(&entry->lock) == id)
+			recover_locked_inode(info, entry);
+		if (daxfs_load64(&entry->flock) & bit)
+			daxfs_change64(&entry->flock, bit | DAXFS_FLOCK_EX, 0);
+		if (daxfs_load64(&entry->users) & bit)
+			daxfs_change64(&entry->users, bit, 0);
+	}
+
+	daxfs_cas64(&info->super->storage, id, 0);
+	daxfs_publish64(&id_entry(info, id)->id, 0);
+	pr_info("daxfs: recovered participant %u\n", DAXFS_ID_IDX(id));
+}
+
+static void recover_dead(struct daxfs_info *info, u64 id)
+{
+	__le64 *lock = &info->super->recover_lock;
+	u64 owner;
+
+	/* Not daxfs_lock(), which would recover a dead owner first */
+	while ((owner = daxfs_cas64(lock, 0, info->id))) {
+		if (id_dead(info, owner) &&
+		    daxfs_cas64(lock, owner, info->id) == owner)
+			break;
+		usleep_range(100, 500);
+	}
+
+	if (id_dead(info, id))
+		recover_participant(info, id);
+	daxfs_unlock(info, lock);
+}
+
+int daxfs_declare_dead(struct daxfs_info *info, u64 id)
+{
+	struct daxfs_participant *p = id_entry(info, id);
+
+	if (!p || !id || (id & DAXFS_ID_DEAD))
+		return -EINVAL;
+	if (id == info->id)
+		return -EBUSY;
+	if (daxfs_cas64(&p->id, id, id | DAXFS_ID_DEAD) != id)
+		return -ESRCH;
+
+	pr_info("daxfs: participant %u declared dead\n", DAXFS_ID_IDX(id));
+	recover_dead(info, id);
+	return 0;
+}
+
+/*
+ * ============================================================================
+ * Joining and leaving
+ * ============================================================================
+ */
+
+static void housekeeping(struct work_struct *work)
+{
+	struct daxfs_info *info = container_of(to_delayed_work(work),
+					       struct daxfs_info, housekeeping);
+	u64 unlinks;
+	u32 i;
+
+	if (daxfs_fenced(info)) {
+		pr_err("daxfs: this mount was declared dead, unmount it\n");
+		return;
+	}
+	daxfs_add64(&info->super->participants[info->idx].beat, 1);
+
+	for (i = 0; i < info->participant_count; i++) {
+		struct daxfs_participant *p = &info->super->participants[i];
+		u64 id = daxfs_load64(&p->id), beat = daxfs_load64(&p->beat);
+
+		if (id & DAXFS_ID_DEAD) {
+			recover_dead(info, id & ~DAXFS_ID_DEAD);
+			continue;
+		}
+		if (id != info->peers[i].id || beat != info->peers[i].beat) {
+			info->peers[i].id = id;
+			info->peers[i].beat = beat;
+			info->peers[i].since = jiffies;
+			info->peers[i].warned = false;
+		} else if (id && id != info->id && !info->peers[i].warned &&
+			   time_after(jiffies, info->peers[i].since +
+					       BEAT_TIMEOUT)) {
+			pr_warn("daxfs: participant %u (id 0x%llx) does not respond, declare it dead if its kernel has stopped\n",
+				i, id);
+			info->peers[i].warned = true;
+		}
+	}
+
+	unlinks = daxfs_load64(&info->super->unlink_count);
+	if (unlinks != info->unlink_seen) {
+		info->unlink_seen = unlinks;
+		daxfs_prune_unlinked(info->sb);
+	}
+
+	schedule_delayed_work(&info->housekeeping, HOUSEKEEPING_INTERVAL);
+}
+
+int daxfs_join(struct daxfs_info *info, bool recover)
+{
+	u64 count = daxfs_add64(&info->super->id_count, 1);
+	u32 i;
+
+	if (recover) {
+		daxfs_store64(&info->super->recover_lock, 0);
+		for (i = 0; i < info->participant_count; i++) {
+			u64 id = daxfs_load64(&info->super->participants[i].id);
+
+			if (id)
+				recover_participant(info, id & ~DAXFS_ID_DEAD);
+		}
+	}
+
+	for (i = 0; i < info->participant_count; i++) {
+		u64 id = DAXFS_ID_MAKE(count, i);
+
+		if (daxfs_cas64(&info->super->participants[i].id, 0, id))
+			continue;
+		info->idx = i;
+		info->id = id;
+		INIT_DELAYED_WORK(&info->housekeeping, housekeeping);
+		schedule_delayed_work(&info->housekeeping, 0);
+		return 0;
+	}
+	pr_err("daxfs: all %u participants are in use, see -n of mkdaxfs, or the recover option after a reboot\n",
+	       info->participant_count);
+	return -EBUSY;
+}
+
+/* Everything this mount had in use has been given back */
+void daxfs_leave(struct daxfs_info *info)
+{
+	cancel_delayed_work_sync(&info->housekeeping);
+	daxfs_cas64(&info->super->participants[info->idx].id, info->id, 0);
+}
