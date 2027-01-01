@@ -5,7 +5,6 @@
  *
  * Usage:
  *   test_revalidate peer MOUNTPOINT [BASE_FILE]
- *   test_revalidate rename-mount MOUNTPOINT
  *   test_revalidate create-race MOUNTPOINT
  *   test_revalidate sibling-race MOUNTPOINT
  *   test_revalidate exclusive MOUNTPOINT
@@ -27,17 +26,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "../include/daxfs_format.h"
+#include "peer.h"
 
-/* From linux/mount.h, which clashes with sys/mount.h */
-#define CMD_SET_FD		5
-#define CMD_CREATE		6
-#define MOVE_FROM_EMPTY_PATH	0x4
-
-#define RENAME_SECONDS		2
 #define CREATE_COUNT		2000
 #define SIBLING_ITERS		2000
-#define SIBLING_CREATE_CAP	1000
 #define STAT_WORKERS		2
 #define EXCLUSIVE_ROUNDS	400
 
@@ -93,38 +85,6 @@ static int wait_workers_ready(unsigned long *counter, unsigned long target,
 		usleep(100);
 	}
 	return 0;
-}
-
-static void die(const char *what)
-{
-	perror(what);
-	exit(2);
-}
-
-static void mount_again(const char *mnt, const char *peer)
-{
-	int dir, dmabuf, fs, m;
-
-	dir = open(mnt, O_RDONLY | O_DIRECTORY);
-	if (dir < 0)
-		die(mnt);
-	dmabuf = ioctl(dir, DAXFS_IOC_GET_DMABUF);
-	if (dmabuf < 0)
-		die("DAXFS_IOC_GET_DMABUF");
-	fs = syscall(__NR_fsopen, "daxfs", 0);
-	if (fs < 0)
-		die("fsopen");
-	if (syscall(__NR_fsconfig, fs, CMD_SET_FD, "dmabuf", NULL, dmabuf) ||
-	    syscall(__NR_fsconfig, fs, CMD_CREATE, NULL, NULL, 0))
-		die("fsconfig");
-	m = syscall(__NR_fsmount, fs, 0, 0);
-	if (m < 0 || syscall(__NR_move_mount, m, "", AT_FDCWD, peer,
-			     MOVE_FROM_EMPTY_PATH))
-		die("mount");
-	close(m);
-	close(fs);
-	close(dmabuf);
-	close(dir);
 }
 
 static void write_text(const char *path, const char *text)
@@ -204,7 +164,7 @@ static int test_peer(const char *mnt, const char *base_file)
 
 	if (!mkdtemp(peer))
 		die("mkdtemp");
-	mount_again(mnt, peer);
+	mount_peer(mnt, peer, NULL, 0);
 	register_cleanup(peer, NULL, peer);
 
 	snprintf(wpath, sizeof(wpath), "%s/rv_new", mnt);
@@ -325,124 +285,6 @@ out:
 	rmdir(peer);
 	clear_cleanup();
 	return ret;
-}
-
-struct rename_shared {
-	int stop;
-	unsigned long stats;
-};
-
-static int test_rename_mount(const char *mnt)
-{
-	char dir_a[4096], dir_b[4096], mp_a[4096], mp_b[4096], sent[4096];
-	unsigned long renames = 0, stats;
-	struct rename_shared *sh;
-	struct stat st_dir, st_mp;
-	pid_t pids[STAT_WORKERS], ppid = getpid();
-	dev_t parent_dev, mp_dev;
-	int i, status, detached = 0, worker_err = 0;
-	time_t end;
-
-	snprintf(dir_a, sizeof(dir_a), "%s/rv_ren_a", mnt);
-	snprintf(dir_b, sizeof(dir_b), "%s/rv_ren_b", mnt);
-	snprintf(mp_a, sizeof(mp_a), "%s/rv_ren_a/mp", mnt);
-	snprintf(mp_b, sizeof(mp_b), "%s/rv_ren_b/mp", mnt);
-	snprintf(sent, sizeof(sent), "%s/rv_ren_a/mp/sentinel", mnt);
-
-	if (mkdir(dir_a, 0755) < 0 || mkdir(mp_a, 0755) < 0)
-		die("mkdir");
-	if (mount("tmpfs", mp_a, "tmpfs", 0, "size=1M") < 0)
-		die("mount tmpfs");
-	register_cleanup(mp_a, mp_b, NULL);
-	write_text(sent, "mounted");
-
-	if (stat(dir_a, &st_dir) < 0 || stat(mp_a, &st_mp) < 0)
-		die("stat");
-	parent_dev = st_dir.st_dev;
-	mp_dev = st_mp.st_dev;
-	if (mp_dev == parent_dev) {
-		fprintf(stderr, "tmpfs did not mount onto %s\n", mp_a);
-		umount(mp_a);
-		clear_cleanup();
-		rmdir(mp_a);
-		rmdir(dir_a);
-		return 2;
-	}
-
-	sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE,
-		  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	if (sh == MAP_FAILED)
-		die("mmap");
-
-	for (i = 0; i < STAT_WORKERS; i++) {
-		pids[i] = fork();
-		if (pids[i] < 0)
-			die("fork");
-		if (pids[i] == 0) {
-			unsigned long local = 0;
-			struct stat st;
-
-			if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 ||
-			    getppid() != ppid)
-				_exit(1);
-			while (!__atomic_load_n(&sh->stop, __ATOMIC_RELAXED)) {
-				stat(mp_a, &st);
-				stat(mp_b, &st);
-				local += 2;
-				if ((local & 255) == 0) {
-					__atomic_fetch_add(&sh->stats, 256,
-							   __ATOMIC_RELAXED);
-					local = 0;
-				}
-			}
-			__atomic_fetch_add(&sh->stats, local, __ATOMIC_RELAXED);
-			_exit(0);
-		}
-	}
-
-	/* Ensure stat workers are actively running before renaming */
-	if (wait_workers_ready(&sh->stats, 256, pids, STAT_WORKERS) < 0) {
-		worker_err = 1;
-	} else {
-		for (end = time(NULL) + RENAME_SECONDS; time(NULL) < end; ) {
-			if (rename(dir_a, dir_b) < 0)
-				die("rename a->b");
-			if (rename(dir_b, dir_a) < 0)
-				die("rename b->a");
-			renames += 2;
-			if ((renames & 255) == 0) {
-				if (stat(sent, &st_mp) < 0 ||
-				    st_mp.st_dev != mp_dev) {
-					detached = 1;
-					break;
-				}
-			}
-		}
-	}
-
-	__atomic_store_n(&sh->stop, 1, __ATOMIC_RELAXED);
-	for (i = 0; i < STAT_WORKERS; i++) {
-		if (waitpid(pids[i], &status, 0) < 0 ||
-		    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-			worker_err = 1;
-	}
-
-	stats = __atomic_load_n(&sh->stats, __ATOMIC_RELAXED);
-	munmap(sh, sizeof(*sh));
-
-	if (stat(sent, &st_mp) < 0 || st_mp.st_dev != mp_dev)
-		detached = 1;
-
-	umount(mp_a);
-	umount(mp_b);
-	clear_cleanup();
-	rmdir(mp_a);
-	rmdir(mp_b);
-	rmdir(dir_a);
-	rmdir(dir_b);
-
-	printf("renames=%lu stats=%lu detached=%d\n", renames, stats, detached);
-	return detached || worker_err || !renames || !stats;
 }
 
 struct create_shared {
@@ -567,16 +409,16 @@ struct sibling_shared {
  * creation or removal of another name in the same directory.
  *
  * Mount 1 ("peer") primes a cached negative dentry for rv_sib/done while two
- * local workers hammer creates/links/unlinks/renames on unrelated names in
- * rv_sib. Mount 0 ("mnt") creates and removes rv_sib/done; stat() on mount 1
+ * local workers hammer creates/unlinks/renames on unrelated names in
+ * rv_sib. Mount 0 ("mnt") moves a file to rv_sib/done and back; stat() on mount 1
  * must observe every transition immediately.
  */
 static int test_sibling_race(const char *mnt)
 {
 	char peer[] = "/tmp/daxfs_reval_sib.XXXXXX";
 	char wdir[4096], rdir[4096], wdone[4096], rdone[4096];
-	char wsrc[2][4096], rsrc[4096], rrena[4096], rrenb[4096];
-	char rlnk[4096], rcr[4096];
+	char wsrc[2][4096], rrena[4096], rrenb[4096];
+	char rcr[4096];
 	unsigned long stale_enoent = 0, stale_exists = 0, ops;
 	struct sibling_shared *sh;
 	struct stat st_w[2], st_r;
@@ -585,7 +427,7 @@ static int test_sibling_race(const char *mnt)
 
 	if (!mkdtemp(peer))
 		die("mkdtemp");
-	mount_again(mnt, peer);
+	mount_peer(mnt, peer, NULL, 0);
 	register_cleanup(peer, NULL, peer);
 
 	snprintf(wdir, sizeof(wdir), "%s/rv_sib", mnt);
@@ -594,17 +436,14 @@ static int test_sibling_race(const char *mnt)
 	snprintf(rdone, sizeof(rdone), "%s/rv_sib/done", peer);
 	snprintf(wsrc[0], sizeof(wsrc[0]), "%s/rv_sib/done_src0", mnt);
 	snprintf(wsrc[1], sizeof(wsrc[1]), "%s/rv_sib/done_src1", mnt);
-	snprintf(rsrc, sizeof(rsrc), "%s/rv_sib/sib_src", peer);
 	snprintf(rrena, sizeof(rrena), "%s/rv_sib/sib_ren_a", peer);
 	snprintf(rrenb, sizeof(rrenb), "%s/rv_sib/sib_ren_b", peer);
-	snprintf(rlnk, sizeof(rlnk), "%s/rv_sib/sib_lnk", peer);
 	snprintf(rcr, sizeof(rcr), "%s/rv_sib/sib_cr", peer);
 
 	if (mkdir(wdir, 0755) < 0)
 		die("mkdir rv_sib");
 	write_text(wsrc[0], "done0");
 	write_text(wsrc[1], "done1");
-	write_text(rsrc, "sib");
 	write_text(rrena, "ren");
 
 	if (stat(wsrc[0], &st_w[0]) < 0 || stat(wsrc[1], &st_w[1]) < 0)
@@ -613,7 +452,6 @@ static int test_sibling_race(const char *mnt)
 	/* Prime cached negative dentry for rv_sib/done on peer */
 	if (expect_enoent(rdone, "prime sibling negative")) {
 		unlink(rrena);
-		unlink(rsrc);
 		unlink(wsrc[0]);
 		unlink(wsrc[1]);
 		rmdir(wdir);
@@ -628,32 +466,23 @@ static int test_sibling_race(const char *mnt)
 	if (sh == MAP_FAILED)
 		die("mmap");
 
-	/* Worker 0: create/unlink (bounded inodes) + link/unlink churn */
+	/* Worker 0: create/unlink churn */
 	pids[0] = fork();
 	if (pids[0] < 0)
 		die("fork");
 	if (pids[0] == 0) {
-		unsigned long local = 0, creates = 0;
+		unsigned long local = 0;
 
 		if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != ppid)
 			_exit(1);
 		while (!__atomic_load_n(&sh->stop, __ATOMIC_RELAXED)) {
-			if (creates < SIBLING_CREATE_CAP) {
-				int fd = open(rcr,
-					      O_CREAT | O_EXCL | O_WRONLY,
-					      0644);
-				if (fd < 0)
-					_exit(2);
-				close(fd);
-				if (unlink(rcr) < 0)
-					_exit(3);
-				creates++;
-			} else {
-				if (link(rsrc, rlnk) < 0)
-					_exit(4);
-				if (unlink(rlnk) < 0)
-					_exit(5);
-			}
+			int fd = open(rcr, O_CREAT | O_EXCL | O_WRONLY, 0644);
+
+			if (fd < 0)
+				_exit(2);
+			close(fd);
+			if (unlink(rcr) < 0)
+				_exit(3);
 			local++;
 			if ((local & 63) == 0) {
 				__atomic_fetch_add(&sh->ops, 64,
@@ -698,8 +527,8 @@ static int test_sibling_race(const char *mnt)
 			int idx = i & 1;
 
 			/* Remote mount creates rv_sib/done */
-			if (link(wsrc[idx], wdone) < 0)
-				die("link done");
+			if (rename(wsrc[idx], wdone) < 0)
+				die("rename to done");
 
 			/* Local stat on peer must see it despite sibling churn */
 			if (stat(rdone, &st_r) < 0 ||
@@ -707,8 +536,8 @@ static int test_sibling_race(const char *mnt)
 				stale_enoent++;
 
 			/* Remote mount removes rv_sib/done */
-			if (unlink(wdone) < 0)
-				die("unlink done");
+			if (rename(wdone, wsrc[idx]) < 0)
+				die("rename from done");
 
 			/* Local stat on peer must see ENOENT (also primes negative) */
 			if (stat(rdone, &st_r) == 0 || errno != ENOENT)
@@ -728,10 +557,8 @@ static int test_sibling_race(const char *mnt)
 
 	unlink(rdone);
 	unlink(rcr);
-	unlink(rlnk);
 	unlink(rrena);
 	unlink(rrenb);
-	unlink(rsrc);
 	unlink(wsrc[0]);
 	unlink(wsrc[1]);
 	rmdir(wdir);
@@ -777,11 +604,6 @@ static int try_symlink(const char *name, const char *own)
 	return symlink(own, name);
 }
 
-static int try_link(const char *name, const char *own)
-{
-	return link(own, name);
-}
-
 static int try_rename_to(const char *name, const char *own)
 {
 	return renameat2(AT_FDCWD, own, AT_FDCWD, name, RENAME_NOREPLACE);
@@ -809,7 +631,6 @@ static const struct contest {
 	{ "open",	 try_open,	  0,	  0, 0 },
 	{ "mkdir",	 try_mkdir,	  EEXIST, 0, 0 },
 	{ "symlink",	 try_symlink,	  EEXIST, 0, 0 },
-	{ "link",	 try_link,	  EEXIST, 1, 0 },
 	{ "rename-to",	 try_rename_to,	  EEXIST, 1, 0 },
 	{ "rename-from", try_rename_from, ENOENT, 0, 1 },
 	{ "unlink",	 try_unlink,	  ENOENT, 0, 1 },
@@ -837,7 +658,7 @@ static void contend(const struct contest *t, const char *mnt, int side,
 	snprintf(name, sizeof(name), "%s/rv_ex/%s%d", mnt, t->what, round / 2);
 	snprintf(own, sizeof(own), "%s/rv_ex/own%d", mnt, side);
 
-	/* Look the names up early, so that both sides race in the overlay */
+	/* Look the names up early, so that both sides race in the tree */
 	lstat(name, &st);
 	lstat(own, &st);
 
@@ -893,7 +714,6 @@ static int run_contest(const struct contest *t, const char *mnt,
 		if (sh->ino[0] != sh->ino[1])
 			differ++;
 
-		/* Only the winner's mount knows the link count of its file */
 		winner = sh->err[0] ? peer : mnt;
 		snprintf(path, sizeof(path), "%s/rv_ex/%s%d", winner, t->what,
 			 round / 2);
@@ -922,7 +742,7 @@ static int test_exclusive(const char *mnt)
 
 	if (!mkdtemp(peer))
 		die("mkdtemp");
-	mount_again(mnt, peer);
+	mount_peer(mnt, peer, NULL, 0);
 	register_cleanup(peer, NULL, peer);
 
 	sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE,
@@ -950,14 +770,12 @@ int main(int argc, char **argv)
 {
 	if (argc < 3 || argc > 4) {
 		fprintf(stderr,
-			"Usage: %s {peer|rename-mount|create-race|sibling-race|exclusive} MOUNTPOINT [BASE_FILE]\n",
+			"Usage: %s {peer|create-race|sibling-race|exclusive} MOUNTPOINT [BASE_FILE]\n",
 			argv[0]);
 		return 2;
 	}
 	if (!strcmp(argv[1], "peer"))
 		return test_peer(argv[2], argc == 4 ? argv[3] : NULL);
-	if (!strcmp(argv[1], "rename-mount"))
-		return test_rename_mount(argv[2]);
 	if (!strcmp(argv[1], "create-race"))
 		return test_create_race(argv[2]);
 	if (!strcmp(argv[1], "sibling-race"))

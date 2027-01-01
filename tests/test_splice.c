@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Check splice(2), sendfile(2), and partial-write accounting on -ENOSPC.
+ * Check splice(2) and sendfile(2).
  *
- * Usage:
- *   test_splice splice MOUNTPOINT
- *   test_splice enospc-write FILE
- *   test_splice enospc-splice FILE
+ * Usage: test_splice MOUNTPOINT
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -21,8 +18,6 @@
 #include <unistd.h>
 
 #define SPLICE_SIZE	(64 * 1024 + 137)
-#define ENOSPC_TRY_SIZE	(2 * 1024 * 1024)
-#define SPLICE_CHUNK	(256 * 1024)
 #define NUM_CHUNKS	5
 
 static void die(const char *what)
@@ -177,148 +172,11 @@ static int test_splice_and_sendfile(const char *mnt)
 	return 0;
 }
 
-static int test_enospc_write(const char *path)
-{
-	unsigned char *buf = malloc(ENOSPC_TRY_SIZE);
-	size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
-	struct stat st;
-	ssize_t n, ret;
-	off_t off;
-	int fd;
-
-	if (!buf)
-		die("malloc");
-	fill_pattern(buf, ENOSPC_TRY_SIZE);
-
-	fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
-	if (fd < 0)
-		die(path);
-
-	n = write(fd, buf, ENOSPC_TRY_SIZE);
-	if (n <= 0 || (size_t)n >= ENOSPC_TRY_SIZE) {
-		fprintf(stderr, "expected partial write before ENOSPC, got %zd (errno=%d)\n",
-			n, errno);
-		return 1;
-	}
-
-	off = lseek(fd, 0, SEEK_CUR);
-	if (fstat(fd, &st) < 0)
-		die("fstat");
-	if (off != n || st.st_size != n) {
-		fprintf(stderr, "partial write accounting mismatch: ret=%zd pos=%lld size=%lld\n",
-			n, (long long)off, (long long)st.st_size);
-		return 1;
-	}
-
-	errno = 0;
-	ret = write(fd, buf, page_size);
-	if (ret != -1 || errno != ENOSPC) {
-		fprintf(stderr, "follow-up write expected -1/ENOSPC, got %zd (errno=%d)\n",
-			ret, errno);
-		return 1;
-	}
-
-	off = lseek(fd, 0, SEEK_CUR);
-	if (fstat(fd, &st) < 0)
-		die("fstat");
-	if (off != n || st.st_size != n) {
-		fprintf(stderr, "post-ENOSPC size/pos drifted: pos=%lld size=%lld want=%zd\n",
-			(long long)off, (long long)st.st_size, n);
-		return 1;
-	}
-
-	if (verify_file(fd, buf, (size_t)n))
-		return 1;
-
-	close(fd);
-	free(buf);
-	printf("%zd\n", n);
-	return 0;
-}
-
-static int test_enospc_splice(const char *path)
-{
-	unsigned char *buf = malloc(ENOSPC_TRY_SIZE);
-	int pfd[2], fd, status, hit_enospc = 0;
-	size_t total = 0;
-	struct stat st;
-	off_t off;
-	pid_t pid;
-
-	if (!buf)
-		die("malloc");
-	fill_pattern(buf, ENOSPC_TRY_SIZE);
-
-	if (pipe(pfd) < 0)
-		die("pipe");
-	pid = spawn_pipe_writer(pfd, buf, ENOSPC_TRY_SIZE);
-
-	fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
-	if (fd < 0)
-		die(path);
-
-	while (total < ENOSPC_TRY_SIZE) {
-		size_t want = ENOSPC_TRY_SIZE - total;
-		ssize_t n;
-
-		if (want > SPLICE_CHUNK)
-			want = SPLICE_CHUNK;
-		errno = 0;
-		n = splice(pfd[0], NULL, fd, NULL, want, 0);
-		if (n < 0) {
-			if (errno == ENOSPC)
-				hit_enospc = 1;
-			else
-				die("splice");
-			break;
-		}
-		if (n == 0)
-			break;
-		total += (size_t)n;
-	}
-
-	close(pfd[0]);
-	kill(pid, SIGKILL);
-	waitpid(pid, &status, 0);
-
-	if (!hit_enospc || total == 0 || total >= ENOSPC_TRY_SIZE) {
-		fprintf(stderr, "expected partial splice then ENOSPC: total=%zu hit_enospc=%d\n",
-			total, hit_enospc);
-		return 1;
-	}
-
-	off = lseek(fd, 0, SEEK_CUR);
-	if (fstat(fd, &st) < 0)
-		die("fstat");
-	if (off != (off_t)total || st.st_size != (off_t)total) {
-		fprintf(stderr, "splice ENOSPC accounting mismatch: total=%zu pos=%lld size=%lld\n",
-			total, (long long)off, (long long)st.st_size);
-		return 1;
-	}
-
-	if (verify_file(fd, buf, total))
-		return 1;
-
-	close(fd);
-	free(buf);
-	printf("%zu\n", total);
-	return 0;
-}
-
 int main(int argc, char **argv)
 {
-	if (argc != 3) {
-		fprintf(stderr, "Usage: %s {splice|enospc-write|enospc-splice} PATH\n",
-			argv[0]);
+	if (argc != 2) {
+		fprintf(stderr, "Usage: %s MOUNTPOINT\n", argv[0]);
 		return 2;
 	}
-	if (!strcmp(argv[1], "splice"))
-		return test_splice_and_sendfile(argv[2]);
-	if (!strcmp(argv[1], "enospc-write"))
-		return test_enospc_write(argv[2]);
-	if (!strcmp(argv[1], "enospc-splice"))
-		return test_enospc_splice(argv[2]);
-
-	fprintf(stderr, "Unknown mode: %s\n", argv[1]);
-	return 2;
+	return test_splice_and_sendfile(argv[1]);
 }

@@ -24,11 +24,20 @@ static void die(const char *what)
 	exit(2);
 }
 
+static void create(const char *name)
+{
+	int fd = open(name, O_CREAT | O_WRONLY, 0644);
+
+	if (fd < 0)
+		die(name);
+	close(fd);
+}
+
 int main(int argc, char **argv)
 {
-	int i, fd, listed = 0, removed;
+	char name[32] = "0", next[32];
+	int i, listed = 0, removed;
 	struct dirent *de;
-	char name[32];
 	DIR *dir;
 
 	if (argc != 2) {
@@ -37,17 +46,18 @@ int main(int argc, char **argv)
 	}
 	if (chdir(argv[1]) || mkdir("large", 0755) || chdir("large"))
 		die(argv[1]);
-	fd = open("first", O_CREAT | O_WRONLY, 0644);
-	if (fd < 0)
-		die("first");
-	close(fd);
+	create("first");
 
-	/* A link takes less space than a file */
-	for (i = 0; i < NAMES; i++) {
-		snprintf(name, sizeof(name), "%d", i);
-		if (link("first", name) || unlink(name))
-			die(name);
+	/* A file that moves on uses up names, but no inodes */
+	create(name);
+	for (i = 1; i < NAMES; i++) {
+		snprintf(next, sizeof(next), "%d", i);
+		if (rename(name, next))
+			die(next);
+		strcpy(name, next);
 	}
+	if (unlink(name))
+		die(name);
 
 	dir = opendir(".");
 	if (!dir)
