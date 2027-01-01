@@ -16,7 +16,7 @@
 #define DAXFS_IOC_DECLARE_DEAD	_IOW('D', 2, __u64)
 
 #define DAXFS_SUPER_MAGIC	0x64617835	/* "dax5" */
-#define DAXFS_VERSION		10
+#define DAXFS_VERSION		11
 #define DAXFS_NAME_MAX		255
 #define DAXFS_ROOT_INO		1
 #define DAXFS_STAGE_DIR		".daxfs"
@@ -41,7 +41,8 @@
 struct daxfs_participant {
 	__le64 id;		/* 0 if free, with DAXFS_ID_DEAD until recovered */
 	__le64 beat;		/* Counts up while the participant lives */
-	__u8   reserved[16];
+	__le64 epoch;		/* It is done with names retired before this name_epoch */
+	__u8   reserved[8];
 };
 
 struct daxfs_super {
@@ -71,7 +72,7 @@ struct daxfs_super {
 	__le64 recover_lock;
 	__le64 storage;			/* Participant that does the disk I/O */
 	__le64 unlink_count;		/* Counts up when an inode loses its last name */
-	__u8   reserved1[8];
+	__le64 free_name;		/* Stack of names that can be used again */
 
 	__le64 sync_req;		/* A flush was asked for */
 	__le64 sync_done;		/* All changes up to this request are handled */
@@ -79,7 +80,9 @@ struct daxfs_super {
 	__le64 host_blocks;		/* Space on the host, in block_size units */
 	__le64 host_bfree;
 	__le64 host_bavail;
-	__u8   reserved2[1808];
+	__le64 retired;			/* List of names that lookups may still see */
+	__le64 name_epoch;		/* Counts up after names were retired */
+	__u8   reserved2[1792];
 
 	struct daxfs_participant participants[64];
 };
@@ -90,10 +93,19 @@ _Static_assert(sizeof(struct daxfs_super) == 4096, "superblock is 4 KB");
  * Tree
  * ============================================================================
  *
- * An open-addressing hash table of inodes and directory entries, which live in
- * a pool. A bucket is claimed by a cmpxchg on state_key, then its entry is
- * published by one on value. Neither ever goes away: a deleted name stays as
- * a directory entry without a child, and a deleted inode is used again.
+ * A hash table of inodes and directory entries, which live in a pool and start
+ * with a struct daxfs_node. New ones go to the head of the chain of their
+ * bucket, with a cmpxchg. Inodes never leave it, and are used again under the
+ * same number.
+ *
+ * A deleted name is a directory entry without a child. Only the participant
+ * that does the disk I/O takes them out, in these steps, as lookups take no
+ * locks:
+ *
+ * 1. Remove it from its bucket and its directory, and put it on retired.
+ * 2. Increment name_epoch. Each participant waits for its own lookups, and
+ *    then stores the new value in its epoch.
+ * 3. When all have, put it on free_name.
  */
 
 /* A reference to a pool entry, which is 8-byte aligned. 0 is none. */
@@ -102,8 +114,13 @@ _Static_assert(sizeof(struct daxfs_super) == 4096, "superblock is 4 KB");
 #define DAXFS_REF_OFF(ref)	((ref) & ~(__u64)1)
 
 struct daxfs_bucket {
-	__le64 state_key;	/* bit 0 is set once claimed, bits[63:1] = key */
-	__le64 value;		/* Reference to the first entry with the key */
+	__le64 head;		/* Reference to the first entry */
+};
+
+struct daxfs_node {
+	__le32 type;		/* DAXFS_KEY_* */
+	__le32 unused;		/* Has another meaning in each type */
+	__le64 next;		/* Next entry in the bucket */
 };
 
 #define DAXFS_KEY_INODE		1
@@ -112,9 +129,6 @@ struct daxfs_bucket {
 #define DAXFS_KEY_MAKE(type, id)	\
 	(((__u64)(type) << DAXFS_KEY_SHIFT) | \
 	 ((id) & ((1ULL << DAXFS_KEY_SHIFT) - 1)))
-#define DAXFS_KEY_TYPE(key)	((key) >> DAXFS_KEY_SHIFT)
-#define DAXFS_BUCKET_MAKE(key)	(((key) << 1) | 1)
-#define DAXFS_BUCKET_KEY(v)	((v) >> 1)
 
 /* MurmurHash3 finalizer */
 static inline __u64 daxfs_hash(__u64 key)
@@ -170,6 +184,7 @@ static inline __u64 daxfs_dirent_key(__u64 parent_ino, const char *name,
 struct daxfs_inode_entry {
 	__le32 type;		/* DAXFS_KEY_INODE */
 	__le32 mode;
+	__le64 next;
 	__le32 uid;
 	__le32 gid;
 	__le32 nlink;		/* 1 for a directory, 0 if deleted */
@@ -198,21 +213,26 @@ struct daxfs_inode_entry {
 	__le64 link_cap;	/* Room at link, outlives the inode */
 	__le64 next_free;
 };
+_Static_assert(__builtin_offsetof(struct daxfs_inode_entry, next) ==
+	       __builtin_offsetof(struct daxfs_node, next), "starts with a node");
 
 #define DAXFS_FLOCK_EX		(1ULL << 63)
 
 struct daxfs_dirent_entry {
 	__le32 type;		/* DAXFS_KEY_DIRENT */
 	__le32 name_len;
+	__le64 next;
 	__le64 parent_ino;
 	__le64 child;		/* DAXFS_CHILD_* */
 	__le64 host;		/* Inode number of the file with this name on the host */
-	__le64 next;		/* Next entry with the same key */
-	__le64 dir_next;	/* Next entry of the directory */
+	__le64 dir_next;	/* Next entry of the directory, at a lower offset */
+	__le64 next_free;	/* On retired or free_name */
 	char   name[DAXFS_NAME_MAX + 1];
 };
+_Static_assert(__builtin_offsetof(struct daxfs_dirent_entry, next) ==
+	       __builtin_offsetof(struct daxfs_node, next), "starts with a node");
 
-/* free_inode: a counter in the top bits keeps a stale cmpxchg from succeeding */
+/* free_inode, free_name: a counter in the top bits keeps a stale cmpxchg from succeeding */
 #define DAXFS_FREE_REF_BITS	48
 #define DAXFS_FREE_REF_MASK	((1ULL << DAXFS_FREE_REF_BITS) - 1)
 

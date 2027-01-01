@@ -435,6 +435,7 @@ static bool fill_requested(struct daxfs_info *info, char *buf)
 {
 	u64 i, words = DIV_ROUND_UP(daxfs_slot_count(info), 64);
 	bool found = false;
+	int idx;
 
 	for (i = 0; i < words; i++) {
 		u64 bits;
@@ -443,7 +444,9 @@ static bool fill_requested(struct daxfs_info *info, char *buf)
 			continue;
 		bits = daxfs_change64(&info->fill[i], ~0ULL, 0);
 		while (bits) {
+			idx = srcu_read_lock(&info->srcu);
 			fill_slot(info, i * 64 + __ffs64(bits), buf);
+			srcu_read_unlock(&info->srcu, idx);
 			bits &= bits - 1;
 		}
 		found = true;
@@ -1307,6 +1310,7 @@ static bool reclaimable(struct daxfs_inode_entry *entry)
 	return !daxfs_load32(&entry->nlink) && !daxfs_load64(&entry->users) &&
 	       !daxfs_load64(&entry->lock) &&
 	       !daxfs_load64(&entry->host_name) &&
+	       !daxfs_load64(&entry->children) &&
 	       !daxfs_entry_has_flag(entry, DAXFS_INODE_FREE);
 }
 
@@ -1414,6 +1418,8 @@ static void flush_all(struct daxfs_info *info)
 		    !(ret && S_ISDIR(daxfs_load32(&f.inodes[i].entry->mode))))
 			daxfs_store64(&f.inodes[i].entry->clean,
 				      f.inodes[i].change);
+	/* A deleted directory goes after its names */
+	daxfs_tree_reclaim_names(info);
 	reclaim_inodes(info);
 	store_host_space(info);
 out:
@@ -1481,6 +1487,32 @@ int daxfs_sync(struct daxfs_info *info)
 }
 
 /*
+ * Wait until there is something on @stack, which is free_inode or free_name.
+ * Returns false if there is nothing to wait for, or not until @deadline. Do
+ * not call it with info->srcu or a lock held.
+ */
+bool daxfs_wait_reclaim(struct daxfs_info *info, const __le64 *stack,
+			unsigned long deadline)
+{
+	while (time_before(jiffies, deadline)) {
+		if (daxfs_sync(info))
+			return false;
+		if (daxfs_load64(stack) & DAXFS_FREE_REF_MASK)
+			return true;
+		if (!daxfs_load64(&info->super->retired))
+			break;
+		do {
+			if (fatal_signal_pending(current))
+				return false;
+			msleep(20);
+		} while (!daxfs_names_unseen(info) &&
+			 time_before(jiffies, deadline));
+	}
+	pr_warn_ratelimited("daxfs: no room for more names and inodes, see -i of mkdaxfs\n");
+	return false;
+}
+
+/*
  * ============================================================================
  * Start and stop
  * ============================================================================
@@ -1545,6 +1577,8 @@ int daxfs_host_start(struct daxfs_info *info, const char *path)
 		goto fail_lease;
 	}
 	store_host_space(info);
+	/* The last one may have died between retiring names and this */
+	daxfs_add64(&info->super->name_epoch, 1);
 
 	host->fill_thread = kthread_run(run_fill, info, "daxfs-fill");
 	if (IS_ERR(host->fill_thread)) {

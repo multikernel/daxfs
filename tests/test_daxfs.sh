@@ -228,6 +228,31 @@ t_inodes_reused() {
     echo data > "$MNT/churn1" && same "$(cat "$MNT/churn1")" data && host_matches
 }
 
+# Each name is used once, and there is not enough room for all of them
+t_names_reclaimed() {
+    local i m bad="$TEST_DIR/bad"
+
+    rm -f "$bad"
+    mkdir "$MNT/busy" || return 1
+    while [ -d "$PEER/busy" ]; do
+        ls "$PEER/scan" | grep '^f' | sort | uniq | wc -l
+        ls "$PEER/scan" | grep -c '^f'
+    done | grep -vx "$SCAN_FILES" > "$bad" &
+    for i in $(seq 20); do
+        m=$MNT
+        [ $((i % 2)) = 0 ] || m=$PEER
+        (cd "$m" && mkdir "dir$i" &&
+            seq -f "scan/u$i-%g" 200 | xargs touch &&
+            seq -f "dir$i/u%g" 200 | xargs touch &&
+            seq -f "scan/u$i-%g" 200 | xargs rm && rm -r "dir$i") ||
+            { echo "round $i"; rmdir "$MNT/busy"; wait; return 1; }
+    done
+    rmdir "$MNT/busy"
+    wait
+    [ ! -s "$bad" ] || { echo "files listed:"; head "$bad"; return 1; }
+    host_matches
+}
+
 t_hard_links() {
     same "$(stat -c %h "$MNT/hard1")" 3 || return 1
     echo changed > "$MNT/hard1" &&
@@ -464,6 +489,9 @@ main() {
     check "Create a region with few inodes" mount_region "$SRC" -s 32M -i 4000
     check "Inodes of deleted files are used again" t_inodes_reused
 
+    check "Mount a region with few names twice" fresh_mounts -s 32M -i 4000
+    check "Names of deleted files are used again" t_names_reclaimed
+
     check "Mount twice" fresh_mounts -s 128M
     check "A failed write leaves the rest of the page alone" \
         "$SCRIPT_DIR/test_short_write" "$MNT/shortwrite.bin"
@@ -504,7 +532,7 @@ main() {
     check "Files larger than the cache" t_small_cache
     check "Unmount and create the region again" t_remount
     check "mkdaxfs copes with odd directories" t_mkdaxfs
-    check "A file is found behind a million deleted ones" t_large_dir
+    check "A file is found after a million names came and went" t_large_dir
     check "Corrupt regions" t_corrupt
     check "Unmount" unmount_all
 

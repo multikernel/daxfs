@@ -16,6 +16,7 @@
 #include "daxfs.h"
 
 #define HOUSEKEEPING_INTERVAL	(5 * HZ)
+#define EPOCH_INTERVAL		HZ
 #define BEAT_TIMEOUT		(30 * HZ)
 #define KTHREAD_LOCK_TIMEOUT	(10 * HZ)
 
@@ -186,8 +187,10 @@ static void recover_participant(struct daxfs_info *info, u64 id)
 	u64 bit = BIT_ULL(DAXFS_ID_IDX(id));
 	struct daxfs_tree_iter iter = {};
 	struct daxfs_inode_entry *entry;
+	int idx;
 
 	daxfs_cache_recover(info, id);
+	idx = srcu_read_lock(&info->srcu);
 
 	while ((entry = daxfs_tree_next_inode(info, &iter))) {
 		if (daxfs_load64(&entry->lock) == id)
@@ -197,6 +200,7 @@ static void recover_participant(struct daxfs_info *info, u64 id)
 		if (daxfs_load64(&entry->users) & bit)
 			daxfs_change64(&entry->users, bit, 0);
 	}
+	srcu_read_unlock(&info->srcu, idx);
 
 	daxfs_cas64(&info->super->storage, id, 0);
 	daxfs_publish64(&id_entry(info, id)->id, 0);
@@ -242,6 +246,49 @@ int daxfs_declare_dead(struct daxfs_info *info, u64 id)
  * Joining and leaving
  * ============================================================================
  */
+
+/* Can no lookup of any participant see the names that are retired? */
+bool daxfs_names_unseen(struct daxfs_info *info)
+{
+	u64 epoch = daxfs_load64(&info->super->name_epoch);
+	u32 i;
+
+	for (i = 0; i < info->participant_count; i++) {
+		struct daxfs_participant *p = &info->super->participants[i];
+
+		/* One that joins after this looks at a tree without them */
+		if (daxfs_observe64(&p->id) &&
+		    daxfs_observe64(&p->epoch) < epoch)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Report when the lookups that were there at the start of an epoch are over.
+ * Does not wait for them, as readdir() can take long to copy to user memory.
+ */
+static void epoch_work(struct work_struct *work)
+{
+	struct daxfs_info *info = container_of(to_delayed_work(work),
+					       struct daxfs_info, epoch_work);
+	struct daxfs_participant *p = &info->super->participants[info->idx];
+	u64 epoch = daxfs_observe64(&info->super->name_epoch);
+
+	if (daxfs_fenced(info))
+		return;
+	if (info->epoch_wait &&
+	    poll_state_synchronize_srcu(&info->srcu, info->srcu_cookie)) {
+		daxfs_publish64(&p->epoch, info->epoch_wait);
+		info->epoch_wait = 0;
+	}
+	if (!info->epoch_wait && daxfs_load64(&p->epoch) != epoch) {
+		info->srcu_cookie = start_poll_synchronize_srcu(&info->srcu);
+		info->epoch_wait = epoch;
+	}
+	schedule_delayed_work(&info->epoch_work,
+			      info->epoch_wait ? HZ / 20 : EPOCH_INTERVAL);
+}
 
 static void housekeeping(struct work_struct *work)
 {
@@ -309,8 +356,12 @@ int daxfs_join(struct daxfs_info *info, bool recover)
 			continue;
 		info->idx = i;
 		info->id = id;
+		daxfs_publish64(&info->super->participants[i].epoch,
+				daxfs_observe64(&info->super->name_epoch));
 		INIT_DELAYED_WORK(&info->housekeeping, housekeeping);
+		INIT_DELAYED_WORK(&info->epoch_work, epoch_work);
 		schedule_delayed_work(&info->housekeeping, 0);
+		schedule_delayed_work(&info->epoch_work, EPOCH_INTERVAL);
 		return 0;
 	}
 	pr_err("daxfs: all %u participants are in use, see -n of mkdaxfs, or the recover option after a reboot\n",
@@ -322,5 +373,6 @@ int daxfs_join(struct daxfs_info *info, bool recover)
 void daxfs_leave(struct daxfs_info *info)
 {
 	cancel_delayed_work_sync(&info->housekeeping);
+	cancel_delayed_work_sync(&info->epoch_work);
 	daxfs_cas64(&info->super->participants[info->idx].id, info->id, 0);
 }

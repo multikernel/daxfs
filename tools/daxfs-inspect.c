@@ -269,21 +269,22 @@ static int cmd_tree(void)
 	uint64_t used = 0, files = 0, dirs = 0, links = 0, deleted = 0;
 	uint64_t changed = 0, locked = 0, names = 0, old_names = 0;
 	uint64_t staged = 0;
+	/* More than there can be, in case a chain is a circle */
+	uint64_t limit = le64toh(super->pool_size) / sizeof(struct daxfs_node);
 
 	for (i = 0; i < bucket_count; i++) {
-		uint64_t state_key = load64(&buckets[i].state_key);
-		uint64_t ref = load64(&buckets[i].value);
-		struct daxfs_inode_entry *entry;
-		struct daxfs_dirent_entry *de;
-		int limit = 1024;
+		uint64_t ref = load64(&buckets[i].head);
+		struct daxfs_node *node;
 
-		used += !!state_key;
-		if (!state_key || !ref)
-			continue;
+		used += !!ref;
+		for (; ref && limit--; ref = load64(&node->next)) {
+			struct daxfs_inode_entry *entry;
+			struct daxfs_dirent_entry *de;
 
-		if (DAXFS_KEY_TYPE(DAXFS_BUCKET_KEY(state_key)) ==
-		    DAXFS_KEY_DIRENT) {
-			while (ref && limit--) {
+			node = pool_ptr(ref, sizeof(*node));
+			if (!node)
+				break;
+			if (node->type == htole32(DAXFS_KEY_DIRENT)) {
 				de = pool_ptr(ref, sizeof(*de));
 				if (!de)
 					break;
@@ -291,29 +292,28 @@ static int cmd_tree(void)
 					names++;
 				else
 					old_names++;
-				ref = load64(&de->next);
+				continue;
 			}
-			continue;
-		}
 
-		entry = pool_ptr(ref, sizeof(*entry));
-		if (!entry)
-			continue;
-		if (!le32toh(entry->nlink))
-			deleted++;
-		else if (S_ISDIR(le32toh(entry->mode)))
-			dirs++;
-		else if (S_ISLNK(le32toh(entry->mode)))
-			links++;
-		else
-			files++;
-		changed += entry->change != entry->clean;
-		staged += le64toh(entry->host_name) == DAXFS_HOST_STAGED;
-		if (entry->lock) {
-			printf("Inode %llu is locked by 0x%llx\n",
-			       (unsigned long long)le64toh(entry->ino),
-			       (unsigned long long)le64toh(entry->lock));
-			locked++;
+			entry = pool_ptr(ref, sizeof(*entry));
+			if (!entry)
+				break;
+			if (!le32toh(entry->nlink))
+				deleted++;
+			else if (S_ISDIR(le32toh(entry->mode)))
+				dirs++;
+			else if (S_ISLNK(le32toh(entry->mode)))
+				links++;
+			else
+				files++;
+			changed += entry->change != entry->clean;
+			staged += le64toh(entry->host_name) == DAXFS_HOST_STAGED;
+			if (entry->lock) {
+				printf("Inode %llu is locked by 0x%llx\n",
+				       (unsigned long long)le64toh(entry->ino),
+				       (unsigned long long)le64toh(entry->lock));
+				locked++;
+			}
 		}
 	}
 

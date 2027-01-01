@@ -11,6 +11,7 @@
 #include <linux/dma-buf.h>
 #include <linux/iosys-map.h>
 #include <linux/mutex.h>
+#include <linux/srcu.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
@@ -65,6 +66,11 @@ struct daxfs_info {
 	struct daxfs_host *host;	/* Set while this mount does the disk I/O */
 	wait_queue_head_t fill_wait;
 	wait_queue_head_t flush_wait;
+
+	struct srcu_struct srcu;	/* Held by who uses names of the tree */
+	struct delayed_work epoch_work;
+	unsigned long srcu_cookie;
+	u64 epoch_wait;			/* To report once srcu_cookie is over */
 
 	struct delayed_work housekeeping;
 	u64 unlink_seen;
@@ -123,11 +129,15 @@ size_t daxfs_copy_from_iter(struct daxfs_info *info, void *dst, size_t len,
 /* validate.c */
 int daxfs_validate_super(struct daxfs_info *info);
 
-/* tree.c: inodes and names */
+/*
+ * tree.c: inodes and names. A name can be used for something else once it is
+ * deleted, so hold info->srcu or the lock of its directory while using it. The
+ * flush thread need not, as it is the one that makes them available.
+ */
 struct daxfs_tree_iter {
 	u32 bucket;
 	u64 next;
-	unsigned int chained;
+	u64 chained;
 };
 
 void *daxfs_pool_ptr(struct daxfs_info *info, u64 ref, size_t size);
@@ -143,6 +153,7 @@ struct daxfs_dirent_entry *daxfs_tree_get_name(struct daxfs_info *info,
 struct daxfs_inode_entry *daxfs_tree_alloc_inode(struct daxfs_info *info);
 void daxfs_tree_free_inode(struct daxfs_info *info,
 			   struct daxfs_inode_entry *entry);
+void daxfs_tree_reclaim_names(struct daxfs_info *info);
 int daxfs_tree_set_link(struct daxfs_info *info,
 			struct daxfs_inode_entry *entry, const char *target,
 			size_t len);
@@ -180,6 +191,7 @@ static inline bool daxfs_entry_has_flag(const struct daxfs_inode_entry *entry,
 int daxfs_join(struct daxfs_info *info, bool recover);
 void daxfs_leave(struct daxfs_info *info);
 bool daxfs_fenced(struct daxfs_info *info);
+bool daxfs_names_unseen(struct daxfs_info *info);
 int daxfs_lock(struct daxfs_info *info, __le64 *lock);
 void daxfs_unlock(struct daxfs_info *info, __le64 *lock);
 int daxfs_lock_inodes(struct daxfs_info *info,
@@ -218,6 +230,10 @@ static inline void *daxfs_cache_data(struct daxfs_info *info, u64 slot)
 int daxfs_host_start(struct daxfs_info *info, const char *path);
 void daxfs_host_stop(struct daxfs_info *info);
 int daxfs_sync(struct daxfs_info *info);
+
+#define DAXFS_RECLAIM_TIMEOUT	(5 * HZ)
+bool daxfs_wait_reclaim(struct daxfs_info *info, const __le64 *stack,
+			unsigned long deadline);
 
 /* inode.c */
 struct inode *daxfs_iget(struct super_block *sb, u64 child);

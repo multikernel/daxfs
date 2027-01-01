@@ -52,12 +52,11 @@ static int alloc_region(void)
 
 static void insert(struct region *r, uint64_t key, uint64_t ref)
 {
-	uint32_t i = (uint32_t)daxfs_hash(key) % BUCKETS;
+	struct daxfs_bucket *b = &r->buckets[(uint32_t)daxfs_hash(key) % BUCKETS];
+	struct daxfs_node *node = (void *)((char *)r->inodes + DAXFS_REF_OFF(ref));
 
-	while (r->buckets[i].state_key)
-		i = (i + 1) % BUCKETS;
-	r->buckets[i].state_key = htole64(DAXFS_BUCKET_MAKE(key));
-	r->buckets[i].value = htole64(ref);
+	node->next = b->head;
+	b->head = htole64(ref);
 }
 
 /* A root directory with one empty file */
@@ -153,6 +152,8 @@ static void wrong_type(struct region *r)
 {
 	r->inodes[0].children = htole64(ROOT_REF);
 }
+/* Makes lookups of other names in the bucket go in circles */
+static void chain_loop(struct region *r) { r->dirent.next = htole64(DIRENT_REF); }
 static void name_loop(struct region *r) { r->dirent.dir_next = htole64(DIRENT_REF); }
 
 static const struct {
@@ -181,12 +182,13 @@ static const struct {
 	{ "nul",		nul,		   1, 0 },
 	{ "name outside",	name_outside,	   1, 0 },
 	{ "wrong type",		wrong_type,	   1, 0 },
+	{ "chain loop",		chain_loop,	   1, 1 },
 	{ "name loop",		name_loop,	   1, 1 },
 };
 
 static int check(unsigned int i)
 {
-	int fd = alloc_region(), names = 0, mounted, err = 0;
+	int fd = alloc_region(), names = 0, mounted, err = 0, want_err, j;
 	struct region *r = mmap(NULL, total_size, PROT_READ | PROT_WRITE,
 				MAP_SHARED, fd, 0);
 	struct dirent *de;
@@ -211,13 +213,19 @@ static int check(unsigned int i)
 		closedir(dir);
 		snprintf(path, sizeof(path), "%s/file", mnt);
 		stat(path, &st);
+		for (j = 0; j < BUCKETS * 4; j++) {
+			snprintf(path, sizeof(path), "%s/none%d", mnt, j);
+			stat(path, &st);
+		}
 		if (umount(mnt))
 			die("umount");
 	}
 
-	/* Whatever is wrong with a tree that mounts shows up in readdir() */
+	/* readdir() does not use the hash table, but finds everything else */
+	want_err = mounted && cases[i].change != no_change &&
+		   cases[i].change != chain_loop ? EIO : 0;
 	if (mounted == cases[i].mounts && names == cases[i].names &&
-	    err == (mounted && cases[i].change != no_change ? EIO : 0))
+	    err == want_err)
 		return 0;
 	printf("%s: %s, %d names, readdir: %s\n", cases[i].what,
 	       mounted ? "mounted" : "not mounted", names, strerror(err));
