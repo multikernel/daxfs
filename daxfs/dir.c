@@ -2,6 +2,9 @@
 /*
  * daxfs directory operations
  *
+ * Each operation locks every inode it changes, directories included, and then
+ * checks that the names still are what the VFS thinks.
+ *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
 
@@ -10,68 +13,9 @@
 #include "daxfs.h"
 
 /*
- * Get directory entries from base image (flat dirent array)
- */
-struct daxfs_dirent *daxfs_get_base_dirents(struct daxfs_info *info,
-					    u64 dir_ino, u32 *count)
-{
-	struct daxfs_base_inode *dir_raw;
-	struct daxfs_dirent *dirents;
-	u64 base_offset;
-	u64 data_offset;
-	u64 size;
-
-	if (!info->base_inodes || dir_ino > info->base_inode_count) {
-		*count = 0;
-		return NULL;
-	}
-
-	dir_raw = &info->base_inodes[dir_ino - 1];
-	data_offset = le64_to_cpu(dir_raw->data_offset);
-	size = le64_to_cpu(dir_raw->size);
-
-	if (size == 0) {
-		*count = 0;
-		return NULL;
-	}
-
-	/* data_offset is relative to base image start */
-	base_offset = le64_to_cpu(info->super->base_offset);
-
-	dirents = daxfs_mem_ptr(info, base_offset + data_offset, size);
-	*count = dirents ? size / DAXFS_DIRENT_SIZE : 0;
-	return dirents;
-}
-
-/*
- * Check if name exists in base image only (no overlay checks)
- */
-bool daxfs_name_exists_base(struct daxfs_info *info, u64 parent_ino,
-			    const char *name, int namelen, u64 *ino_out)
-{
-	struct daxfs_dirent *dirents;
-	u32 dirent_count, i;
-
-	dirents = daxfs_get_base_dirents(info, parent_ino, &dirent_count);
-	for (i = 0; i < dirent_count; i++) {
-		struct daxfs_dirent *de = &dirents[i];
-		u16 child_name_len = daxfs_dirent_name_len(de);
-
-		if (namelen == child_name_len &&
-		    memcmp(name, de->name, namelen) == 0) {
-			if (ino_out)
-				*ino_out = le32_to_cpu(de->ino);
-			return true;
-		}
-	}
-
-	return false;
-}
-
-/*
  * Per-dentry local-mutation sequence stored in dentry->d_fsdata (initialized
  * to NULL/0 by __d_alloc()). An odd value means a local directory operation
- * (create, mkdir, symlink, link, or rename) is between updating the overlay
+ * (create, mkdir, symlink or rename) is between updating the tree
  * and finishing the dcache update (d_instantiate() / d_move()) on @dentry.
  * Parent i_rwsem (and lock_rename() for rename) serializes writers on any
  * given dentry, while daxfs_d_revalidate_common() reads locklessly.
@@ -81,7 +25,7 @@ static inline unsigned long daxfs_dentry_seq_read(const struct dentry *dentry)
 	unsigned long seq = (unsigned long)READ_ONCE(dentry->d_fsdata);
 
 	/*
-	 * Order sampling the sequence before reading dentry/overlay state.
+	 * Order sampling the sequence before reading dentry/tree state.
 	 * Pairs with smp_wmb() in daxfs_dentry_update_end().
 	 */
 	smp_rmb();
@@ -92,7 +36,7 @@ static inline bool daxfs_dentry_seq_changed(const struct dentry *dentry,
 					    unsigned long seq)
 {
 	/*
-	 * Order reading dentry/overlay state before re-sampling the sequence.
+	 * Order reading dentry/tree state before re-sampling the sequence.
 	 * Pairs with smp_wmb() in daxfs_dentry_update_begin().
 	 */
 	smp_rmb();
@@ -105,9 +49,9 @@ static inline void daxfs_dentry_update_begin(struct dentry *dentry)
 
 	WRITE_ONCE(dentry->d_fsdata, (void *)(seq + 1));
 	/*
-	 * Order marking @dentry odd before mutating the overlay so a
+	 * Order marking @dentry odd before mutating the tree so a
 	 * concurrent daxfs_d_revalidate_common() observes the local update
-	 * before the overlay change. Pairs with smp_rmb() in
+	 * before the tree change. Pairs with smp_rmb() in
 	 * daxfs_dentry_seq_changed().
 	 */
 	smp_wmb();
@@ -127,430 +71,230 @@ static inline void daxfs_dentry_update_end(struct dentry *dentry)
 	WRITE_ONCE(dentry->d_fsdata, (void *)(seq + 1));
 }
 
-static u64 daxfs_dirent_child(const struct inode *inode)
+static struct daxfs_inode_entry *inode_entry(struct inode *inode)
 {
-	return DAXFS_OVL_CHILD_MAKE(inode->i_mode, inode->i_ino);
+	return inode ? DAXFS_I(inode)->entry : NULL;
 }
 
-/*
- * Unified lookup: overlay first, then base image.
- * If the overlay has a tombstone for this name, it's deleted.
- */
+/* The host keeps files there that have no place of their own */
+static bool name_reserved(struct inode *dir, const struct qstr *name)
+{
+	return dir->i_ino == DAXFS_ROOT_INO &&
+	       name->len == strlen(DAXFS_STAGE_DIR) &&
+	       !memcmp(name->name, DAXFS_STAGE_DIR, name->len);
+}
+
 static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
 				   unsigned int flags)
 {
 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct inode *inode = NULL;
-	u64 ino;
+	struct daxfs_dirent_entry *de;
+	struct inode *inode;
+	u64 child;
 
 	if (dentry->d_name.len > DAXFS_NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
 
-	/* Check overlay first */
-	if (info->overlay) {
-		struct daxfs_ovl_dirent_entry *de;
-
-		de = daxfs_overlay_lookup_dirent(info, dir->i_ino,
-						 dentry->d_name.name,
-						 dentry->d_name.len);
-		if (de) {
-			u64 child = daxfs_overlay_dirent_child(info, de);
-
-			if (child == DAXFS_OVL_CHILD_NONE)
-				return d_splice_alias(NULL, dentry);
-			inode = daxfs_iget(dir->i_sb,
-					   DAXFS_OVL_CHILD_INO(child));
-			if (IS_ERR(inode))
-				return ERR_CAST(inode);
-			return d_splice_alias(inode, dentry);
-		}
-	}
-
-	/*
-	 * Check base image. No need to re-check overlay for tombstones here:
-	 * if overlay had a tombstone for this name, we would have found it
-	 * in the overlay check above and returned NULL already.
-	 */
-	if (daxfs_name_exists_base(info, dir->i_ino,
-				   dentry->d_name.name, dentry->d_name.len,
-				   &ino)) {
-		inode = daxfs_iget(dir->i_sb, ino);
-		if (IS_ERR(inode))
-			return ERR_CAST(inode);
-	}
+	do {
+		de = daxfs_tree_lookup(info, dir->i_ino, dentry->d_name.name,
+				       dentry->d_name.len);
+		child = de ? daxfs_observe64(&de->child) : DAXFS_CHILD_NONE;
+		inode = child ? daxfs_iget(dir->i_sb, child) : NULL;
+		/* If the inode is gone, the name is or will be as well */
+	} while (inode == ERR_PTR(-ESTALE) &&
+		 daxfs_load64(&de->child) != child);
 
 	return d_splice_alias(inode, dentry);
+}
+
+/*
+ * Make a new inode and give it a name. The inode is locked until the name
+ * points to it, so that recovery looks at it if this kernel dies.
+ */
+static int new_inode_at(struct inode *dir, struct dentry *dentry, umode_t mode,
+			const char *target)
+{
+	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
+	struct daxfs_inode_entry *parent = DAXFS_I(dir)->entry, *entry;
+	struct daxfs_dirent_entry *de;
+	struct inode *inode;
+	int ret;
+
+	if (dentry->d_name.len > DAXFS_NAME_MAX)
+		return -ENAMETOOLONG;
+	if (name_reserved(dir, &dentry->d_name))
+		return -EPERM;
+
+	if (unlikely(daxfs_fenced(info)))
+		return -EIO;
+	entry = daxfs_tree_alloc_inode(info);
+	/* A flush makes the inodes of deleted files available again */
+	if (entry == ERR_PTR(-ENOSPC) && !daxfs_sync(info))
+		entry = daxfs_tree_alloc_inode(info);
+	if (IS_ERR(entry))
+		return PTR_ERR(entry);
+
+	entry->mode = cpu_to_le32(mode);
+	entry->uid = cpu_to_le32(from_kuid(&init_user_ns, current_fsuid()));
+	entry->gid = cpu_to_le32(from_kgid(&init_user_ns, current_fsgid()));
+	entry->size = 0;
+	entry->mtime = daxfs_encode_time(current_time(dir));
+	entry->ctime = entry->mtime;
+	entry->flock = 0;
+	if (target) {
+		ret = daxfs_tree_set_link(info, entry, target, strlen(target));
+		if (ret)
+			goto fail;
+	}
+	smp_wmb();
+	daxfs_store32(&entry->nlink, 1);
+
+	inode = daxfs_iget(dir->i_sb, daxfs_entry_child(entry));
+	if (IS_ERR(inode)) {
+		ret = PTR_ERR(inode);
+		goto fail;
+	}
+
+	ret = daxfs_lock(info, &parent->lock);
+	if (ret)
+		goto fail_inode;
+	if (!daxfs_load32(&parent->nlink)) {
+		ret = -ENOENT;
+		goto fail_locked;
+	}
+	de = daxfs_tree_get_name(info, parent, &dentry->d_name);
+	if (IS_ERR(de)) {
+		ret = PTR_ERR(de);
+		goto fail_locked;
+	}
+	if (daxfs_load64(&de->child)) {
+		ret = -EEXIST;
+		goto fail_locked;
+	}
+
+	daxfs_store64(&entry->name, daxfs_pool_ref(info, de));
+	/*
+	 * Mark @dentry until it has the inode, so that a concurrent
+	 * daxfs_d_revalidate() does not find it stale.
+	 */
+	daxfs_dentry_update_begin(dentry);
+	daxfs_publish64(&de->child, daxfs_entry_child(entry));
+	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
+	daxfs_entry_changed(entry);
+	daxfs_unlock(info, &parent->lock);
+	daxfs_unlock(info, &entry->lock);
+	d_instantiate(dentry, inode);
+	daxfs_dentry_update_end(dentry);
+
+	daxfs_refresh_inode(dir);
+	return 0;
+
+fail_locked:
+	daxfs_unlock(info, &parent->lock);
+fail_inode:
+	daxfs_store32(&entry->nlink, 0);
+	daxfs_unlock(info, &entry->lock);
+	clear_nlink(inode);
+	iput(inode);
+	return ret;
+fail:
+	daxfs_store32(&entry->nlink, 0);
+	daxfs_unlock(info, &entry->lock);
+	return ret;
 }
 
 static int daxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 			struct dentry *dentry, umode_t mode, bool excl)
 {
-	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct daxfs_ovl_inode_entry ie;
-	struct inode *inode;
-	u64 new_ino;
-	int ret;
+	int ret = new_inode_at(dir, dentry, mode | S_IFREG, NULL);
 
-	if (!info->overlay)
-		return -EROFS;
-
-	if (dentry->d_name.len > DAXFS_NAME_MAX)
-		return -ENAMETOOLONG;
-
-	/* Allocate inode number */
-	new_ino = daxfs_overlay_alloc_ino(info);
-	if (!new_ino)
-		return -ENOSPC;
-
-	/* Create overlay inode entry */
-	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
-	ie.mode = cpu_to_le32(mode);
-	ie.uid = cpu_to_le32(from_kuid(&init_user_ns, current_fsuid()));
-	ie.gid = cpu_to_le32(from_kgid(&init_user_ns, current_fsgid()));
-	ie.size = cpu_to_le64(0);
-	ie.nlink = cpu_to_le32(1);
-	ie.flags = 0;
-	ie.mtime = daxfs_encode_time(current_time(dir));
-	ie.ctime = ie.mtime;
-
-	ret = daxfs_overlay_insert_inode(info, new_ino, &ie);
-	if (ret)
-		return ret;
-
-	/* Create VFS inode before publishing the dirent so the mark stays brief */
-	inode = daxfs_iget(dir->i_sb, new_ino);
-	if (IS_ERR(inode))
-		return PTR_ERR(inode);
-
-	/*
-	 * Mark @dentry around overlay dirent publication and d_instantiate()
-	 * so concurrent daxfs_d_revalidate() sees a local update in progress
-	 * on this dentry instead of invalidating it before instantiation.
-	 */
-	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
-				       DAXFS_OVL_CHILD_NONE,
-				       daxfs_dirent_child(inode));
-	if (!ret)
-		d_instantiate(dentry, inode);
-	daxfs_dentry_update_end(dentry);
-	if (ret) {
-		clear_nlink(inode);
-		iput(inode);
-		/* Without O_EXCL, have the VFS look up and open the winner's */
-		return ret == -EEXIST && !excl ? -ESTALE : ret;
-	}
-
-	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
-	return 0;
+	/* Without O_EXCL, have the VFS look up and open the winner's */
+	return ret == -EEXIST && !excl ? -ESTALE : ret;
 }
 
-static int __daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
-			 struct dentry *dentry, umode_t mode)
-{
-	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct daxfs_ovl_inode_entry ie;
-	struct inode *inode;
-	u64 new_ino;
-	int ret;
-
-	if (!info->overlay)
-		return -EROFS;
-
-	if (dentry->d_name.len > DAXFS_NAME_MAX)
-		return -ENAMETOOLONG;
-
-	new_ino = daxfs_overlay_alloc_ino(info);
-	if (!new_ino)
-		return -ENOSPC;
-
-	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
-	ie.mode = cpu_to_le32(mode | S_IFDIR);
-	ie.uid = cpu_to_le32(from_kuid(&init_user_ns, current_fsuid()));
-	ie.gid = cpu_to_le32(from_kgid(&init_user_ns, current_fsgid()));
-	ie.size = cpu_to_le64(0);
-	ie.nlink = cpu_to_le32(2);	/* . and parent link */
-	ie.flags = 0;
-	ie.mtime = daxfs_encode_time(current_time(dir));
-	ie.ctime = ie.mtime;
-
-	ret = daxfs_overlay_insert_inode(info, new_ino, &ie);
-	if (ret)
-		return ret;
-
-	inode = daxfs_iget(dir->i_sb, new_ino);
-	if (IS_ERR(inode))
-		return PTR_ERR(inode);
-
-	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
-				       DAXFS_OVL_CHILD_NONE,
-				       daxfs_dirent_child(inode));
-	if (!ret)
-		d_instantiate(dentry, inode);
-	daxfs_dentry_update_end(dentry);
-	if (ret) {
-		clear_nlink(inode);
-		iput(inode);
-		return ret;
-	}
-
-	inc_nlink(dir);
-	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
-	return 0;
-}
-
-/*
- * ->mkdir changed from returning int to returning struct dentry * in
- * Linux 6.15 (a dentry may be substituted for the one passed in, NULL
- * meaning "keep the original"). Wrap the shared helper accordingly.
- * ERR_PTR(0) is NULL, so the success path maps cleanly.
- */
+/* Linux 6.15 changed the return type, with NULL for success */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
 static struct dentry *daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 				  struct dentry *dentry, umode_t mode)
 {
-	return ERR_PTR(__daxfs_mkdir(idmap, dir, dentry, mode));
+	return ERR_PTR(new_inode_at(dir, dentry, mode | S_IFDIR, NULL));
 }
 #else
 static int daxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 		       struct dentry *dentry, umode_t mode)
 {
-	return __daxfs_mkdir(idmap, dir, dentry, mode);
+	return new_inode_at(dir, dentry, mode | S_IFDIR, NULL);
 }
 #endif
 
-/* Account for a name of @inode that is gone */
-static void daxfs_drop_link(struct inode *inode)
+static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
+			 struct dentry *dentry, const char *target)
 {
-	struct daxfs_ovl_inode_entry *oie;
+	return new_inode_at(dir, dentry, S_IFLNK | 0777, target);
+}
 
-	drop_nlink(inode);
+/* Account for a name of @inode that is gone. The inode must be locked. */
+static void drop_link(struct daxfs_info *info, struct inode *inode)
+{
+	struct daxfs_inode_entry *entry = DAXFS_I(inode)->entry;
+	u32 nlink = daxfs_load32(&entry->nlink);
 
-	/*
-	 * Persist the decremented link count so a hard-linked inode reports
-	 * the right nlink after remount. Only meaningful when an overlay
-	 * inode entry exists (it always does for a still-referenced inode
-	 * that was created or hard-linked in the overlay).
-	 */
-	oie = daxfs_overlay_get_inode(DAXFS_SB(inode->i_sb), inode->i_ino);
-	if (oie) {
-		WRITE_ONCE(oie->nlink, cpu_to_le32(inode->i_nlink));
-		smp_wmb();
-	}
+	if (!WARN_ON_ONCE(!nlink))
+		daxfs_store32(&entry->nlink, nlink - 1);
+	daxfs_touch(inode, ATTR_CTIME);
+	if (nlink <= 1)
+		daxfs_add64(&info->super->unlink_count, 1);
+}
 
-	/* Do not spend an overlay entry on a base inode that is going away */
-	if (inode->i_nlink)
-		daxfs_touch(inode, ATTR_CTIME);
-	else
-		inode_set_ctime_current(inode);
+/* Returns the error for a name that should point at @want and does not */
+static int name_changed(u64 child, u64 want)
+{
+	if (child == want)
+		return 0;
+	return child ? -ESTALE : -ENOENT;
 }
 
 static int daxfs_unlink(struct inode *dir, struct dentry *dentry)
 {
 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	int ret;
-
-	if (!info->overlay)
-		return -EROFS;
-
-	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
-				       daxfs_dirent_child(d_inode(dentry)),
-				       DAXFS_OVL_CHILD_NONE);
-	if (ret)
-		return ret;
-
-	daxfs_drop_link(d_inode(dentry));
-	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
-
-	return 0;
-}
-
-/*
- * Check if a directory is empty (no live children in base image or overlay).
- * Base image entries that have overlay tombstones are considered deleted.
- */
-static bool daxfs_dir_is_empty(struct daxfs_info *info, struct inode *dir)
-{
-	struct daxfs_dirent *dirents;
-	u32 dirent_count, i;
-
-	/* Check base image entries (skip tombstoned ones) */
-	dirents = daxfs_get_base_dirents(info, dir->i_ino, &dirent_count);
-	for (i = 0; i < dirent_count; i++) {
-		struct daxfs_dirent *de = &dirents[i];
-		u16 name_len = daxfs_dirent_name_len(de);
-
-		if (info->overlay) {
-			struct daxfs_ovl_dirent_entry *ode;
-
-			ode = daxfs_overlay_lookup_dirent(info, dir->i_ino,
-							  de->name, name_len);
-			if (ode && daxfs_overlay_dirent_child(info, ode) ==
-				   DAXFS_OVL_CHILD_NONE)
-				continue;
-		}
-		return false;
-	}
-
-	/* Check overlay entries */
-	if (daxfs_overlay_dir_has_entries(info, dir->i_ino))
-		return false;
-
-	return true;
-}
-
-static int daxfs_rmdir(struct inode *dir, struct dentry *dentry)
-{
-	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
 	struct inode *inode = d_inode(dentry);
-
-	if (!daxfs_dir_is_empty(info, inode))
-		return -ENOTEMPTY;
-
-	return daxfs_unlink(dir, dentry);
-}
-
-static int daxfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
-			 struct dentry *dentry, const char *target)
-{
-	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct daxfs_ovl_inode_entry ie;
-	struct inode *inode;
-	u64 new_ino;
-	size_t target_len = strlen(target);
+	struct daxfs_inode_entry *locks[] = {
+		inode_entry(dir), inode_entry(inode),
+	};
+	struct daxfs_dirent_entry *de;
 	int ret;
 
-	if (!info->overlay)
-		return -EROFS;
-
-	if (dentry->d_name.len > DAXFS_NAME_MAX)
-		return -ENAMETOOLONG;
-
-	new_ino = daxfs_overlay_alloc_ino(info);
-	if (!new_ino)
-		return -ENOSPC;
-
-	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
-	ie.mode = cpu_to_le32(S_IFLNK | 0777);
-	ie.uid = cpu_to_le32(from_kuid(&init_user_ns, current_fsuid()));
-	ie.gid = cpu_to_le32(from_kgid(&init_user_ns, current_fsgid()));
-	ie.size = cpu_to_le64(target_len);
-	ie.nlink = cpu_to_le32(1);
-	ie.flags = 0;
-	ie.mtime = daxfs_encode_time(current_time(dir));
-	ie.ctime = ie.mtime;
-
-	ret = daxfs_overlay_insert_inode(info, new_ino, &ie);
+	ret = daxfs_lock_inodes(info, locks, ARRAY_SIZE(locks));
 	if (ret)
 		return ret;
 
-	/* Store symlink target in first data page */
-	{
-		u64 pool_off;
-		void *page = daxfs_overlay_alloc_page(info, new_ino, 0,
-						      &pool_off);
-
-		if (!page)
-			return -ENOSPC;
-		memcpy(page, target, target_len + 1);
-		page = daxfs_overlay_publish_page(info, new_ino, 0,
-						  pool_off, page);
-		if (!page)
-			return -ENOSPC;
-	}
-
-	inode = daxfs_iget(dir->i_sb, new_ino);
-	if (IS_ERR(inode))
-		return PTR_ERR(inode);
-
-	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
-				       DAXFS_OVL_CHILD_NONE,
-				       daxfs_dirent_child(inode));
-	if (!ret)
-		d_instantiate(dentry, inode);
-	daxfs_dentry_update_end(dentry);
-	if (ret) {
-		clear_nlink(inode);
-		iput(inode);
-		return ret;
-	}
-
-	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
-	return 0;
-}
-
-/*
- * Hard link: add a second name in @dir for the inode behind @old_dentry.
- *
- * The new dirent points at the existing inode number, so lookup of either
- * name resolves to the same overlay inode entry. The link count is bumped
- * both on the VFS inode and in the persisted overlay entry; if the target
- * still lives only in the read-only base image, an overlay entry is
- * materialized from current VFS state first (same copy-up as ->setattr).
- */
-static int daxfs_link(struct dentry *old_dentry, struct inode *dir,
-		      struct dentry *dentry)
-{
-	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct inode *inode = d_inode(old_dentry);
-	struct daxfs_ovl_inode_entry *existing;
-	u32 new_nlink;
-	int ret;
-
-	if (!info->overlay)
-		return -EROFS;
-
-	if (dentry->d_name.len > DAXFS_NAME_MAX)
-		return -ENAMETOOLONG;
-
-	/* VFS rejects directory hard links before calling us; guard anyway. */
-	if (S_ISDIR(inode->i_mode))
-		return -EPERM;
-
-	new_nlink = inode->i_nlink + 1;
-
-	/* Persist the bumped link count in the overlay inode entry. */
-	existing = daxfs_copy_up_inode(inode);
-	if (IS_ERR(existing))
-		return PTR_ERR(existing);
-	WRITE_ONCE(existing->nlink, cpu_to_le32(new_nlink));
-	smp_wmb();
-
-	/* New name -> same inode number. */
-	daxfs_dentry_update_begin(dentry);
-	ret = daxfs_overlay_set_dirent(info, dir->i_ino, &dentry->d_name,
-				       DAXFS_OVL_CHILD_NONE,
-				       daxfs_dirent_child(inode));
+	de = daxfs_tree_lookup(info, dir->i_ino, dentry->d_name.name,
+			       dentry->d_name.len);
+	ret = de ? name_changed(daxfs_load64(&de->child),
+				daxfs_entry_child(inode_entry(inode))) :
+		   -ENOENT;
+	if (!ret && S_ISDIR(inode->i_mode) &&
+	    !daxfs_tree_dir_empty(info, inode_entry(inode)))
+		ret = -ENOTEMPTY;
 	if (!ret) {
-		inc_nlink(inode);
-		ihold(inode);
-		d_instantiate(dentry, inode);
-	}
-	daxfs_dentry_update_end(dentry);
-	if (ret) {
-		/* Roll back the link-count bump on failure. */
-		WRITE_ONCE(existing->nlink, cpu_to_le32(new_nlink - 1));
-		smp_wmb();
-		return ret;
+		daxfs_publish64(&de->child, DAXFS_CHILD_NONE);
+		drop_link(info, inode);
+		daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
 	}
 
-	daxfs_touch(inode, ATTR_CTIME);
-	daxfs_touch(dir, ATTR_MTIME | ATTR_CTIME);
-	return 0;
+	daxfs_unlock_inodes(info, locks, ARRAY_SIZE(locks));
+	daxfs_refresh_inode(inode);
+	daxfs_refresh_inode(dir);
+	return ret;
 }
 
 /*
- * Rename: point the new name at the inode FIRST, then delete the old name.
+ * Only files and symlinks move, and only those with a single name. So the
+ * path of everything else stays the same, and the flush can read where a file
+ * belongs in one step.
  *
- * Ordering matters for crash safety: if we crash between the two
- * overlay operations, the file is visible in both locations (harmless
- * duplication) rather than invisible in both (data loss).
- *
- * A new name that exists switches from one inode to the other in a single
- * store, so at no time is it missing. Programs commit a file by renaming it
- * over the last version, and rely on this.
+ * At no time is a new name that exists missing. Programs commit a file by
+ * renaming it over the last version, and rely on this.
  */
 static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 			struct dentry *old_dentry, struct inode *new_dir,
@@ -559,154 +303,116 @@ static int daxfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	struct daxfs_info *info = DAXFS_SB(old_dir->i_sb);
 	struct inode *inode = d_inode(old_dentry);
 	struct inode *target = d_inode(new_dentry);
-	u64 child = daxfs_dirent_child(inode);
-	u64 replaced = target ? daxfs_dirent_child(target) :
-				DAXFS_OVL_CHILD_NONE;
+	struct daxfs_inode_entry *entry = inode_entry(inode);
+	struct daxfs_inode_entry *locks[] = {
+		inode_entry(old_dir), inode_entry(new_dir), entry,
+		inode_entry(target),
+	};
+	u64 child = daxfs_entry_child(entry);
+	u64 replaced = target ? daxfs_entry_child(inode_entry(target)) :
+				DAXFS_CHILD_NONE;
+	struct daxfs_dirent_entry *from, *to;
 	int ret;
-
-	if (!info->overlay)
-		return -EROFS;
 
 	if (flags & ~RENAME_NOREPLACE)
 		return -EINVAL;
-
+	if (new_dentry->d_name.len > DAXFS_NAME_MAX)
+		return -ENAMETOOLONG;
+	if (S_ISDIR(inode->i_mode) ||
+	    daxfs_entry_has_flag(entry, DAXFS_INODE_HARDLINK))
+		return -EXDEV;
 	if (target && (flags & RENAME_NOREPLACE))
 		return -EEXIST;
+	if (name_reserved(new_dir, &new_dentry->d_name))
+		return -EPERM;
 
-	/* The VFS made sure that only a directory replaces a directory */
-	if (target && S_ISDIR(target->i_mode) &&
-	    !daxfs_dir_is_empty(info, target))
-		return -ENOTEMPTY;
+	ret = daxfs_lock_inodes(info, locks, ARRAY_SIZE(locks));
+	if (ret)
+		return ret;
+
+	ret = -ENOENT;
+	if (!daxfs_load32(&inode_entry(new_dir)->nlink))
+		goto out_unlock;
+	from = daxfs_tree_lookup(info, old_dir->i_ino, old_dentry->d_name.name,
+				 old_dentry->d_name.len);
+	if (!from)
+		goto out_unlock;
+	ret = name_changed(daxfs_load64(&from->child), child);
+	if (ret)
+		goto out_unlock;
+	to = daxfs_tree_get_name(info, inode_entry(new_dir),
+				 &new_dentry->d_name);
+	if (IS_ERR(to)) {
+		ret = PTR_ERR(to);
+		goto out_unlock;
+	}
+	if (daxfs_load64(&to->child) != replaced) {
+		/* Have the VFS look again, unless the name must not exist */
+		ret = flags & RENAME_NOREPLACE ? -EEXIST : -ESTALE;
+		goto out_unlock;
+	}
 
 	daxfs_dentry_update_begin(old_dentry);
 	daxfs_dentry_update_begin(new_dentry);
 
-	/* Step 1: Set new dirent (file becomes visible in new location) */
-	ret = daxfs_overlay_set_dirent(info, new_dir->i_ino,
-				       &new_dentry->d_name, replaced, child);
-	if (ret) {
-		/* Look again, unless the new name must not exist */
-		if (ret == -ENOENT ||
-		    (ret == -EEXIST && !(flags & RENAME_NOREPLACE)))
-			ret = -ESTALE;
-		goto out_update;
-	}
-
-	/* Step 2: Remove old dirent (file disappears from old location) */
-	ret = daxfs_overlay_set_dirent(info, old_dir->i_ino,
-				       &old_dentry->d_name, child,
-				       DAXFS_OVL_CHILD_NONE);
-	if (ret) {
-		/*
-		 * Undo step 1. Its dirent exists, so this needs no space. It
-		 * only fails if another host changed the new name since, and
-		 * then that change stands.
-		 */
-		daxfs_overlay_set_dirent(info, new_dir->i_ino,
-					 &new_dentry->d_name, child, replaced);
-		goto out_update;
-	}
-
-	/*
-	 * Move dentries before clearing the local-update marks
-	 * (FS_RENAME_DOES_D_MOVE) so a concurrent daxfs_d_revalidate()
-	 * cannot observe the tombstone while old_dentry is still hashed
-	 * at the old name and detach its submounts.
-	 */
-	d_move(old_dentry, new_dentry);
-
-out_update:
-	daxfs_dentry_update_end(new_dentry);
-	daxfs_dentry_update_end(old_dentry);
-	if (ret)
-		return ret;
+	/* With next_name set, recovery can finish this from any point */
+	daxfs_publish64(&entry->next_name, daxfs_pool_ref(info, to));
+	smp_wmb();
+	daxfs_publish64(&to->child, child);
+	daxfs_publish64(&from->child, DAXFS_CHILD_NONE);
+	daxfs_publish64(&entry->name, daxfs_pool_ref(info, to));
+	daxfs_publish64(&entry->next_name, DAXFS_REF_NONE);
 
 	if (target)
-		daxfs_drop_link(target);
+		drop_link(info, target);
 	daxfs_touch(inode, ATTR_CTIME);
 	daxfs_touch(old_dir, ATTR_MTIME | ATTR_CTIME);
 	if (new_dir != old_dir)
 		daxfs_touch(new_dir, ATTR_MTIME | ATTR_CTIME);
+	daxfs_unlock_inodes(info, locks, ARRAY_SIZE(locks));
 
+	/*
+	 * Move the dentries before the marks are cleared
+	 * (FS_RENAME_DOES_D_MOVE), or daxfs_d_revalidate() could find the old
+	 * name gone while old_dentry still has it, and detach its submounts.
+	 */
+	d_move(old_dentry, new_dentry);
+	daxfs_dentry_update_end(new_dentry);
+	daxfs_dentry_update_end(old_dentry);
+
+	if (target)
+		daxfs_refresh_inode(target);
+	daxfs_refresh_inode(inode);
+	daxfs_refresh_inode(old_dir);
+	daxfs_refresh_inode(new_dir);
 	return 0;
+
+out_unlock:
+	daxfs_unlock_inodes(info, locks, ARRAY_SIZE(locks));
+	return ret;
 }
 
-/*
- * A position must keep its meaning while names come and go, so it does not
- * count the names listed so far:
- *
- *   0, 1               . and ..
- *   2 + i              entry i of the base image, deleted or not
- *   2 + base count     start of the overlay entries, see
- *                      daxfs_overlay_iterate_dir()
- */
 static int daxfs_iterate(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
-	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct daxfs_dirent *dirents;
-	u32 dirent_count;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
-
-	/*
-	 * Emit the names from the base image, as what the overlay turned them
-	 * into. daxfs_overlay_iterate_dir() leaves them out.
-	 */
-	dirents = daxfs_get_base_dirents(info, dir->i_ino, &dirent_count);
-	for (; ctx->pos - 2 < dirent_count; ctx->pos++) {
-		struct daxfs_dirent *de = &dirents[ctx->pos - 2];
-		u64 child_ino = le32_to_cpu(de->ino);
-		u16 name_len = daxfs_dirent_name_len(de);
-		u32 mode = le32_to_cpu(de->mode);
-		unsigned char dtype;
-
-		if (info->overlay) {
-			struct daxfs_ovl_dirent_entry *ode;
-
-			ode = daxfs_overlay_lookup_dirent(info, dir->i_ino,
-							  de->name, name_len);
-			if (ode) {
-				u64 child = daxfs_overlay_dirent_child(info, ode);
-
-				if (child == DAXFS_OVL_CHILD_NONE)
-					continue;
-				child_ino = DAXFS_OVL_CHILD_INO(child);
-				mode = DAXFS_OVL_CHILD_MODE(child);
-			}
-		}
-
-		switch (mode & S_IFMT) {
-		case S_IFREG: dtype = DT_REG; break;
-		case S_IFDIR: dtype = DT_DIR; break;
-		case S_IFLNK: dtype = DT_LNK; break;
-		default: dtype = DT_UNKNOWN; break;
-		}
-
-		if (!dir_emit(ctx, de->name, name_len, child_ino, dtype))
-			return 0;
-	}
-
-	/* Emit entries from overlay */
-	if (info->overlay)
-		return daxfs_overlay_iterate_dir(info, dir->i_ino, ctx,
-						 2 + (loff_t)dirent_count);
-
-	return 0;
+	return daxfs_tree_iterate(DAXFS_SB(dir->i_sb), DAXFS_I(dir)->entry,
+				  ctx);
 }
 
 const struct inode_operations daxfs_dir_inode_ops = {
 	.lookup		= daxfs_lookup,
 	.create		= daxfs_create,
 	.mkdir		= daxfs_mkdir,
-	.link		= daxfs_link,
 	.unlink		= daxfs_unlink,
-	.rmdir		= daxfs_rmdir,
+	.rmdir		= daxfs_unlink,
 	.rename		= daxfs_rename,
 	.symlink	= daxfs_symlink,
 	.getattr	= daxfs_getattr,
 	.setattr	= daxfs_setattr,
+	.permission	= daxfs_permission,
 };
 
 const struct file_operations daxfs_dir_ops = {
@@ -723,17 +429,17 @@ static int daxfs_d_revalidate_common(struct inode *dir,
 				     unsigned int flags)
 {
 	struct daxfs_info *info = DAXFS_SB(dir->i_sb);
-	struct daxfs_ovl_dirent_entry *de;
+	struct daxfs_dirent_entry *de;
 	struct inode *inode;
 	unsigned long seq;
-	u64 child;
+	u64 child, want;
 
-	if (READ_ONCE(dentry->d_parent) == dentry || !info->overlay)
+	if (READ_ONCE(dentry->d_parent) == dentry)
 		return 1;
 
 retry:
 	/*
-	 * Pair with daxfs_dentry_update_{begin,end}() around local overlay +
+	 * Pair with daxfs_dentry_update_{begin,end}() around local tree and
 	 * dcache updates on @dentry. Never spin because writers hold i_rwsem
 	 * and may be preempted; trust the dcache only while a local change on
 	 * this dentry is in progress.
@@ -776,18 +482,11 @@ retry:
 		return 0;
 	}
 
-	/*
-	 * Only check the overlay. The base image is immutable and overlay
-	 * dirents are never removed (deletes turn into tombstones), so an
-	 * absent overlay dirent means the cached entry cannot be stale.
-	 */
-	de = daxfs_overlay_lookup_dirent(info, dir->i_ino, name->name,
-					 name->len);
-	if (!de)
-		return 1;
-
-	child = daxfs_overlay_dirent_child(info, de);
-	if (DAXFS_OVL_CHILD_INO(child) == (inode ? inode->i_ino : 0))
+	de = daxfs_tree_lookup(info, dir->i_ino, name->name, name->len);
+	child = de ? daxfs_observe64(&de->child) : DAXFS_CHILD_NONE;
+	want = inode ? DAXFS_CHILD_MAKE(inode->i_mode, inode->i_generation,
+					inode->i_ino) : DAXFS_CHILD_NONE;
+	if (child == want)
 		return 1;
 
 	if (flags & LOOKUP_RCU)
