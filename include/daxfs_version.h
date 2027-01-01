@@ -3,10 +3,9 @@
  * daxfs software release version.
  *
  * This is the release version of the daxfs project as a whole (kernel
- * module + user-space tools). It is distinct from the on-disk format
- * versions in daxfs_format.h (DAXFS_VERSION, DAXFS_OVERLAY_VERSION,
- * DAXFS_PCACHE_VERSION), which are bumped only when the binary layout
- * changes. This file is the single source of truth for the release
+ * module + user-space tools). It is distinct from the region format
+ * version in daxfs_format.h (DAXFS_VERSION), which is bumped only when the
+ * binary layout changes. This file is the single source of truth for the release
  * version; the top-level Makefile parses DAXFS_RELEASE_STRING from it.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.

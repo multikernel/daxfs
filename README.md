@@ -1,228 +1,115 @@
 # DAXFS
 
-**Disaggregated filesystem for multi-kernel and multi-host shared memory.**
+**A simple filesystem for kernels that share memory.**
 
-DAXFS operates directly on DAX-capable memory (persistent memory, CXL memory, or DMA
-buffers) via direct load/store access. Multiple independent kernels or CXL-connected
-hosts sharing memory get a unified storage layer: shared namespace, cooperative page
-cache, and zero-copy CPU/GPU access over aggregated distributed storage.
+DAXFS puts one tree and one page cache in shared memory, in front of a directory on the host. Several kernels mount it at the same time and read and write the same files. Each page of a file is in memory once, no matter how many kernels use it, and changes are written back to the original files.
 
-**Not for traditional disks.** DAXFS requires byte-addressable memory with DAX support.
-It cannot run on block devices; the entire design assumes direct memory pointer access
-and synchronization with `cmpxchg`.
+It is made for [multikernel](https://github.com/multikernel), where several kernels run side by side on one machine. It needs byte-addressable memory that all of them can map, and does not run on block devices.
 
 ## Features
 
-- **Zero-copy reads** - Direct memory access, no page cache overhead
-- **Lock-free writes** - CAS-based hash overlay, no locks between participants in one cache-coherence domain (see [Coherence model](docs/COHERENCE.md))
-- **Shared page cache** - Demand-paged cache in DAX memory, visible to all participants sharing a cache-coherent domain
-- **Multi-kernel namespace** - Each kernel instance exports local storage into a shared filesystem (multikernel, single coherence domain); cross-host CXL is gated future work (see [Coherence model](docs/COHERENCE.md))
-- **Flexible backing** - Physical address, DAX device, or dma-buf
-- **Security by simplicity** - Flat directory format, bounded validation, no pointer chasing
+- **One copy of everything** - `read()`, `write()` and all mappings use the page in shared memory. Ten kernels that run the same program share one copy of its code.
+- **Concurrent writers** - Every kernel can create, write, rename and delete in the same directories. There is no server and no master.
+- **Instantly visible** - All mounts look at the same memory, so a change in one is there in all others, with nothing to invalidate.
+- **Your files stay files** - Changes go back to the same paths in the host directory, without a daemon and without an image format.
+- **Survives crashes** - When a kernel dies, the others release its locks and finish what it was doing. Another one can take over the disk I/O.
 
 ## Use Cases
 
-- **LLM inference serving** - Multiple GPU kernels share model weights through daxfs; one copy in shared memory serves all instances, cold start goes from minutes to seconds
-- **Multikernel/multi-host** - Shared rootfs across kernel instances or CXL-connected hosts with cooperative caching
-- **CXL memory pooling** - Common filesystem across CXL-connected hosts with lock-free concurrent access
-- **GPU/accelerator** - Zero-copy access to data via dma-buf
-- **Container rootfs** - Shared base image with writable overlay per container
-
-## Why Not ...
-
-| Filesystem | Limitation for this use case |
-|------------|------------------------------|
-| **tmpfs/ramfs** | Per-instance, N containers = N copies in memory |
-| **overlayfs** | No multi-kernel/multi-host support, copy-up on write, page cache overhead |
-| **erofs** | Read-only, fscache is per-kernel so N kernels = N cache copies |
-| **famfs** | Single-writer metadata, no shared caching, no CAS coordination (see below) |
-| **cramfs** | Block I/O + page cache, no direct memory mapping |
-
-### DAXFS vs FamFS
-
-Both DAXFS and [FamFS](https://github.com/cxl-micron-reskit/famfs) target
-CXL shared memory, but they differ fundamentally in architecture:
-
-| | DAXFS | FamFS |
-|---|---|---|
-| **Coordination model** | Peer-to-peer via `cmpxchg` | Single master, clients replay metadata log |
-| **Writes** | Lock-free CAS overlay, any host can write concurrently | Master creates files; clients default read-only, user manages coherency if writable |
-| **Shared caching** | Cooperative page cache (pcache) across all hosts, clock-based eviction | None; each node manages its own access |
-| **Allocation** | Self-contained image with internal bump allocator | Per-file extent lists allocated by master |
-| **File operations** | Create, read, write (COW), delete (tombstone) | Pre-allocate only (no append, truncate, or delete) |
-| **Image model** | Self-contained: superblock + base image + overlay + pcache in one region | No images; files are individually mapped extents |
-| **Coherence model** | Lock-free `cmpxchg` within one hardware cache-coherence domain (multikernel); cross-host CXL requires CXL 3.0 hardware coherence and is gated/unvalidated (see [Coherence model](docs/COHERENCE.md)) | Single-writer log; user manages coherency |
-| **Layered storage** | Base image + overlay (shared base with per-instance COW) | No layering concept |
-
-FamFS is a thin mapping layer that exposes pre-allocated files on shared memory.
-DAXFS is a general-purpose shared in-memory filesystem that uses shared-memory
-atomics for lock-free coordination within a cache-coherence domain: concurrent
-writes, cooperative caching, and layered storage without a central coordinator.
-Cross-host CXL operation requires hardware coherence and is gated future work;
-see [Coherence model](docs/COHERENCE.md).
+- **Container images** - Many kernel instances boot from one Docker image and write to it together.
+- **Model weights** - Inference servers in different kernels map the same copy of the weights.
+- **Shared working directories** - Kernels exchange files at memory speed.
 
 ## Building
 
 ```bash
-make              # build kernel module + tools
-make clean
+make              # kernel module and tools
+make tests        # test programs, run them with tests/test_daxfs.sh as root
 ```
 
-Requires Linux 5.11+ and `CONFIG_FS_DAX` enabled in the target kernel.
+Linux 6.8 or later is needed.
 
 ## Usage
 
 ```bash
-# Create a static read-only image
-mkdaxfs -d /path/to/rootfs -o image.daxfs
+# Put a region in front of /srv/data and mount it
+mkdaxfs -d /srv/data -H /dev/dma_heap/system -m /mnt
 
-# Create and mount from DMA heap (read-only)
-mkdaxfs -d /path/to/rootfs -H /dev/dma_heap/system -s 256M -m /mnt
+# The same in memory at a known address, which other kernels can mount too
+mkdaxfs -d /srv/data -D /dev/mem -p 0x100000000 -s 1G
+mount -t daxfs -o phys=0x100000000,size=0x40000000,export=/srv/data none /mnt
 
-# Split mode: metadata+overlay+cache in DAX, file data in backing file (writable)
-mkdaxfs -d /path/to/rootfs -H /dev/dma_heap/mk -m /mnt -o /data/rootfs.img
-
-# Empty mode: writable filesystem with no base image
-mkdaxfs --empty -H /dev/dma_heap/mk -m /mnt -s 256M
-
-# Writable image with embedded file data, no backing file needed
-mkdaxfs -d /path/to/rootfs -H /dev/dma_heap/system -m /mnt -O 128M
-
-# Custom overlay sizing
-mkdaxfs -d /path/to/rootfs -o image.daxfs -O 128M -B 131072
-
-# Create at physical address, then mount separately
-mkdaxfs -d /path/to/rootfs -p 0x100000000 -s 256M
-mount -t daxfs -o phys=0x100000000,size=0x10000000 none /mnt
-
-# Split mode mount with backing file
-mount -t daxfs -o phys=ADDR,size=SIZE,backing=/data/rootfs.img none /mnt
+# In the other kernels
+mount -t daxfs -o phys=0x100000000,size=0x40000000 none /mnt
 ```
+
+Only access the directory through DAXFS while a region is in front of it. Changes made behind its back are not noticed and may be overwritten.
+
+To reboot or to start over, unmount everything, which writes back all changes, and run `mkdaxfs` again.
 
 ### mkdaxfs Options
 
 | Option | Description |
 |--------|-------------|
-| `-d, --directory DIR` | Source directory |
-| `-o, --output FILE` | Output file (backing file in split mode) |
-| `-H, --heap PATH` | Allocate from DMA heap |
-| `-m, --mountpoint DIR` | Mount after creating (required with `-H`) |
-| `-p, --phys ADDR` | Write to physical address via `/dev/mem` |
-| `-s, --size SIZE` | Override allocation size |
-| `-O, --overlay SIZE` | Overlay pool size (enables writes; default 64M in split/empty) |
-| `-B, --buckets N` | Overlay bucket count (power of 2; default 65536) |
-| `-C, --pcache-slots N` | Page cache slot count (power of 2; auto in split mode) |
-| `-E, --empty` | Empty mode: overlay + pcache only, no base image |
-| `-V, --validate` | Validate image on mount |
+| `-d, --directory DIR` | The host directory |
+| `-H, --heap PATH` | Allocate from a DMA heap, needs `-m` |
+| `-D, --dax PATH` | Use a device, such as `/dev/dax0.0` or `/dev/lazy_cma` |
+| `-p, --phys ADDR` | Use memory at this address, with `-D /dev/mem` |
+| `-s, --size SIZE` | Size of the region (default: enough to cache all files) |
+| `-m, --mountpoint DIR` | Mount it there, and do the disk I/O from this mount |
+| `-i, --inodes N` | Room for this many files and names (default: one per 8 KB of the region) |
+| `-n, --participants N` | How many mounts can share the region (default 16, at most 63) |
 
 ### Mount Options
 
-`phys=ADDR`, `size=SIZE`, `validate` (check untrusted data),
-`backing=PATH` (backing file for split mode).
+| Option | Description |
+|--------|-------------|
+| `phys=ADDR`, `size=SIZE` | Where the region is |
+| `dmabuf=FD` | The region as a dma-buf, with `fsconfig(FSCONFIG_SET_FD)` |
+| `export=DIR` | Do the disk I/O. One mount has to, in the kernel that has the directory |
+| `recover` | Everyone who had the region mounted is gone, for example after a reboot that left the memory intact |
 
-For dma-buf backing, use the new mount API (`fsopen`/`fsconfig`/`fsmount`) with
-`FSCONFIG_SET_FD` to pass the dma-buf fd.
+If the mount that does the disk I/O goes away, the others keep working on what is in memory. `fsync()` fails, and reading a page that is not cached waits. Any mount that can reach the directory takes over with `mount -o remount,export=DIR /mnt`.
 
-### Inspection
+### When a Kernel Crashes
+
+A kernel that stops responding shows up in the log of the others after 30 seconds. They do not act on it, as a kernel that is only slow would go on writing to files that it believes to have locked. Once you are sure that it has stopped, tell one of the others:
 
 ```bash
-# Show memory layout and status
-daxfs-inspect status -m /mnt/daxfs
-
-# Show overlay hash table details (bucket utilization, entry types, pool usage)
-daxfs-inspect overlay -m /mnt/daxfs
-
-# Inspect via physical address
-daxfs-inspect status -p 0x100000000 -s 256M
+daxfs-inspect status -m /mnt                      # lists the participants
+daxfs-inspect declare-dead 0x6955b0c103 -m /mnt
 ```
 
-## Architecture
+Its locks are released, unfinished renames are completed, and pages it was writing to are written back. Other kernels only ever wait if they need something that the dead one had locked.
 
-### Modes
+If all kernels are gone but the memory is intact, mount with `recover,export=DIR`. If the memory is lost, so are the changes since the last write-back, like with any page cache. Changes are written back every five seconds, and on `sync()` and `fsync()`.
 
-| Mode | Layout | Description |
-|------|--------|-------------|
-| **Static** | `[Super][Base Image]` | Read-only, base image embedded in DAX |
-| **Static with overlay** | `[Super][Base Image][Overlay]` | Writable (`-O`), base image embedded in DAX |
-| **Split** | `[Super][Base Image][Overlay][PCache]` | Writable, metadata+overlay in DAX, file data in backing file |
-| **Empty** | `[Super][Overlay][PCache]` | Writable, no base image, all content via overlay |
+Files without a name of their own are kept in `.daxfs` in the host directory: new ones until their data is on disk, and deleted ones until they are closed. If a crash leaves files there, `mkdaxfs` says so and does not touch them.
 
-### Hash Overlay
+## How It Works
 
-The overlay replaces traditional journaling or log-structured writes with a CAS-based
-hash table on DAX memory. Multiple kernels or CXL hosts can write concurrently with
-no locks.
+A region has a fixed layout, defined in `include/daxfs_format.h`:
 
-- **Open addressing** with linear probing, 16-byte buckets
-- **Atomic insert** via `cmpxchg` on bucket's `state_key` field (FREE→USED), then on `value` to publish the entry
-- **Bump allocator** for pool entries (atomic fetch-and-add on `pool_alloc`)
-- **Entry types**: inode metadata, data pages (4KB COW), directory entries with tombstone deletion
+```
+[superblock][hash table][pool: inodes and names][page cache]
+```
 
-Key encoding (63 bits, the top 3 hold the entry type so that keys of different types never match):
-- **Data**: `(ino << 30) | pgoff` (up to 1G pages per file)
-- **Inode**: `(ino << 30) | 0x3FFFFFFF` (sentinel pgoff)
-- **Dirent**: `FNV-1a(parent_ino, name)` (60-bit hash)
+**Tree.** A hash table leads to inodes and names. Lookups take no locks. A name is a single word that holds the inode it points to, so it changes in one step. Operations that change something lock the inodes involved, always in the same order.
 
-Read path: overlay → base image → pcache (backing store).
-Write path: COW from base image into overlay data page.
+**Page cache.** Each page belongs in one of 16 slots, so there can never be two copies. A kernel counts the slots that it uses, and a slot is only given to another page when no kernel uses it.
 
-### Shared Page Cache
+**Disk I/O.** The mount with `export=DIR` runs two kernel threads. One reads pages that are asked for. The other writes changes back. A new or renamed file only gets its name on the host once its data is on disk, so replacing a file by renaming another over it is as safe as on a local filesystem.
 
-Direct-mapped cache in DAX memory for backing store mode. Within a single
-hardware cache-coherence domain (e.g. multiple kernel instances on one
-coherent machine), the cache is visible to all participants via hardware
-coherence with no software coherency protocol. Cross-host CXL sharing requires
-hardware coherence (CXL 3.0) and is gated future work; see
-[Coherence model](docs/COHERENCE.md).
-
-- **3-state machine**: FREE → PENDING → VALID, all transitions via `cmpxchg`
-- **Multi-file tags**: `tag = (ino << 30) | pgoff`, multiple backing files share one cache
-- **Host fills, spawns wait**: host kernel reads backing file into PENDING slots; spawn kernels busy-poll until VALID
-- **Pre-warming**: `mkdaxfs` pre-populates cache slots at image creation time
-
-## On-Disk Format
-
-Defined in `include/daxfs_format.h` (version 8).
-
-| Region | Content |
-|--------|---------|
-| Superblock | Magic, version, region offsets (4KB) |
-| Base image | Read-only snapshot: inode table + data (optional) |
-| Overlay | CAS hash table + bump-allocated pool (optional, enables writes) |
-| Page cache | Shared cache slots for backing store mode (optional) |
-
-**Base image** (flat format):
-- Inode table: fixed 64-byte entries
-- Data area: file contents + directory entry arrays
-- Directories store `daxfs_dirent` arrays (271 bytes each, 255-char max name)
-
-**Overlay** (hash table):
-- Header (4KB): magic, bucket count, pool offsets, atomic counters
-- Bucket array: `bucket_count × 16` bytes, open addressing
-- Pool: variable-size entries (inodes 48B, data pages 4104B, dirents ~280B)
-
-**Page cache**:
-- Header (4KB): magic, slot count, offsets, pending counter
-- Slot metadata: `slot_count × 16` bytes (state\_tag + ref\_bit)
-- Slot data: `slot_count × 4KB` pages
-
-## Security
-
-DAXFS uses a flat directory format designed for safe handling of untrusted images:
-
-| Property | Benefit |
-|----------|---------|
-| Flat directories | No linked lists, no cycle attacks |
-| Fixed-size dirents | Bounded iteration, trivial validation |
-| Inline names | No string table indirection |
-| Mount-time validation | Optional `validate` mount option |
+**Locks.** They hold the id of the mount that took them, which is how the others can tell what a dead kernel had locked. See [Coherence model](docs/COHERENCE.md) for what the memory must provide.
 
 ## Limitations
 
-- No mknod support (device nodes, FIFOs, sockets not supported)
-- Access times are not stored, and writes through a shared mapping do not update the modification time
-- A shared mapping that has read a page keeps the old data if another kernel is the first to write to that page, until it is mapped again
-- Filename max 255 characters (matches VFS NAME_MAX)
-- Overlay pool entries are recycled via per-type free lists, but the pool itself is not compacted
-- Files are limited to about 1G pages (4TB with 4KB pages) on images with an overlay or a page cache; in split mode the limit applies to the whole backing file
-- Overlay hash table size is fixed at creation time
+- Renaming a directory fails with `EXDEV`, so `mv` copies it. Hard links cannot be created, and files that came with several names cannot be renamed. This keeps every path fixed, which makes the write-back simple
+- No device nodes, FIFOs or sockets. `mkdaxfs` skips them, as well as mount points below the directory
+- `flock()` works between kernels. `fcntl()` locks only hold within one
+- No extended attributes or ACLs
+- Access times are not stored, and writes through a shared mapping only update the modification time when a page is first written to
+- Deleted names keep their space in the region until `mkdaxfs` runs again. They are used again for files with the same name
+- Names have up to 255 bytes and files up to 1G pages, which is 4 TB with 4 KB pages
+- The host directory must keep the inode numbers of its files. Overlayfs does if all layers are on one filesystem
+- All kernels need the same page size
