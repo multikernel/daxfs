@@ -135,6 +135,16 @@ static void odd_data(struct region *r)
 }
 static void no_root(struct region *r) { r->inodes[0].mode = htole32(S_IFREG); }
 static void long_name(struct region *r) { r->dirent.name_len = htole32(-1); }
+static void set_name(struct region *r, const char *name, size_t len)
+{
+	r->dirent.name_len = htole32(len);
+	memcpy(r->dirent.name, name, len);
+}
+static void empty_name(struct region *r) { set_name(r, "", 0); }
+static void dot(struct region *r) { set_name(r, ".", 1); }
+static void dot_dot(struct region *r) { set_name(r, "..", 2); }
+static void slash(struct region *r) { set_name(r, "../x", 4); }
+static void nul(struct region *r) { set_name(r, "a\0b", 3); }
 static void name_outside(struct region *r)
 {
 	r->inodes[0].children = htole64(DAXFS_REF_MAKE(1ULL << 40));
@@ -164,6 +174,11 @@ static const struct {
 	{ "odd data",		odd_data,	   0, 0 },
 	{ "no root",		no_root,	   0, 0 },
 	{ "long name",		long_name,	   1, 0 },
+	{ "empty name",		empty_name,	   1, 0 },
+	{ "dot",		dot,		   1, 0 },
+	{ "dot dot",		dot_dot,	   1, 0 },
+	{ "slash",		slash,		   1, 0 },
+	{ "nul",		nul,		   1, 0 },
 	{ "name outside",	name_outside,	   1, 0 },
 	{ "wrong type",		wrong_type,	   1, 0 },
 	{ "name loop",		name_loop,	   1, 1 },
@@ -171,7 +186,7 @@ static const struct {
 
 static int check(unsigned int i)
 {
-	int fd = alloc_region(), names = 0, mounted;
+	int fd = alloc_region(), names = 0, mounted, err = 0;
 	struct region *r = mmap(NULL, total_size, PROT_READ | PROT_WRITE,
 				MAP_SHARED, fd, 0);
 	struct dirent *de;
@@ -190,8 +205,9 @@ static int check(unsigned int i)
 		dir = opendir(mnt);
 		if (!dir)
 			die("opendir");
-		while ((de = readdir(dir)))
+		while ((errno = 0, de = readdir(dir)))
 			names += de->d_name[0] != '.';
+		err = errno;
 		closedir(dir);
 		snprintf(path, sizeof(path), "%s/file", mnt);
 		stat(path, &st);
@@ -199,10 +215,12 @@ static int check(unsigned int i)
 			die("umount");
 	}
 
-	if (mounted == cases[i].mounts && names == cases[i].names)
+	/* Whatever is wrong with a tree that mounts shows up in readdir() */
+	if (mounted == cases[i].mounts && names == cases[i].names &&
+	    err == (mounted && cases[i].change != no_change ? EIO : 0))
 		return 0;
-	printf("%s: %s, %d names\n", cases[i].what,
-	       mounted ? "mounted" : "not mounted", names);
+	printf("%s: %s, %d names, readdir: %s\n", cases[i].what,
+	       mounted ? "mounted" : "not mounted", names, strerror(err));
 	return 1;
 }
 

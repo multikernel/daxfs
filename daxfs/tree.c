@@ -44,14 +44,29 @@ static void *pool_entry(struct daxfs_info *info, u64 ref, u32 type)
 	return entry;
 }
 
+/*
+ * The VFS never creates other names, but the region may be corrupt, and the
+ * flush makes host paths from them.
+ */
+static bool name_valid(const char *name, u32 len)
+{
+	if (!len || len > DAXFS_NAME_MAX)
+		return false;
+	if (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.')))
+		return false;
+	return !memchr(name, '/', len) && !memchr(name, '\0', len);
+}
+
 struct daxfs_dirent_entry *daxfs_tree_dirent_ref(struct daxfs_info *info,
 						 u64 ref)
 {
 	struct daxfs_dirent_entry *de;
 
 	de = pool_entry(info, ref, DAXFS_KEY_DIRENT);
-	if (de && le32_to_cpu(de->name_len) > DAXFS_NAME_MAX)
+	if (de && !name_valid(de->name, le32_to_cpu(de->name_len))) {
+		pr_err_ratelimited("daxfs: bad name at 0x%llx\n", ref);
 		return NULL;
+	}
 	return de;
 }
 
