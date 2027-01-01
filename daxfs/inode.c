@@ -7,6 +7,7 @@
 
 #include <linux/fs.h>
 #include <linux/slab.h>
+#include <linux/sched/signal.h>
 #include "daxfs.h"
 
 static struct kmem_cache *daxfs_inode_cachep;
@@ -19,17 +20,14 @@ struct inode *daxfs_alloc_inode(struct super_block *sb)
 	if (!di)
 		return NULL;
 
-	di->raw = NULL;
-	di->data_offset = 0;
-	di->cache_no_base = false;
-	xa_init(&di->ovl_pages);
-
+	di->entry = NULL;
+	di->map_count = 0;
+	di->flock_count = 0;
 	return &di->vfs_inode;
 }
 
 void daxfs_free_inode(struct inode *inode)
 {
-	xa_destroy(&DAXFS_I(inode)->ovl_pages);
 	kmem_cache_free(daxfs_inode_cachep, DAXFS_I(inode));
 }
 
@@ -38,92 +36,99 @@ static void daxfs_inode_init_once(void *obj)
 	struct daxfs_inode_info *di = obj;
 
 	inode_init_once(&di->vfs_inode);
+	mutex_init(&di->map_lock);
+	xa_init(&di->map_pins);
+	mutex_init(&di->flock_mutex);
+}
+
+static void refresh_perms(struct inode *inode)
+{
+	struct daxfs_inode_entry *entry = DAXFS_I(inode)->entry;
+	umode_t mode = daxfs_load32(&entry->mode);
+	kuid_t uid = make_kuid(&init_user_ns, daxfs_load32(&entry->uid));
+	kgid_t gid = make_kgid(&init_user_ns, daxfs_load32(&entry->gid));
+
+	if (inode->i_mode != mode)
+		WRITE_ONCE(inode->i_mode, mode);
+	if (!uid_eq(inode->i_uid, uid))
+		inode->i_uid = uid;
+	if (!gid_eq(inode->i_gid, gid))
+		inode->i_gid = gid;
+}
+
+/* Take over what other kernels have changed */
+void daxfs_refresh_inode(struct inode *inode)
+{
+	struct daxfs_inode_entry *entry = DAXFS_I(inode)->entry;
+	loff_t size = daxfs_load64(&entry->size);
+	u32 nlink = daxfs_load32(&entry->nlink);
+
+	spin_lock(&inode->i_lock);
+	refresh_perms(inode);
+	if (i_size_read(inode) != size)
+		i_size_write(inode, size);
+	/* swapon refuses files without blocks, and du reports them as empty */
+	inode->i_blocks = (size + 511) >> 9;
+	inode_set_mtime_to_ts(inode, daxfs_decode_time(READ_ONCE(entry->mtime)));
+	inode_set_ctime_to_ts(inode, daxfs_decode_time(READ_ONCE(entry->ctime)));
+	if (inode->i_nlink != nlink)
+		set_nlink(inode, nlink);
+	spin_unlock(&inode->i_lock);
+}
+
+static void drop_user(struct daxfs_info *info, struct daxfs_inode_entry *entry)
+{
+	if (!daxfs_fenced(info))
+		daxfs_change64(&entry->users, BIT_ULL(info->idx), 0);
 }
 
 /*
- * Get inode - resolves from overlay first, then base image
+ * Get the inode that a directory entry points at, see DAXFS_CHILD_MAKE().
+ * Returns -ESTALE if it has been deleted since @child was read.
  */
-struct inode *daxfs_iget(struct super_block *sb, u64 ino)
+struct inode *daxfs_iget(struct super_block *sb, u64 child)
 {
 	struct daxfs_info *info = DAXFS_SB(sb);
-	struct daxfs_inode_info *di;
+	u32 gen = DAXFS_CHILD_GEN(child);
+	struct daxfs_inode_entry *entry;
 	struct inode *inode;
-	__le64 mtime = 0, ctime = 0;
-	umode_t mode = 0;
-	loff_t size = 0;
-	uid_t uid = 0;
-	gid_t gid = 0;
-	u32 nlink = 1;
+	int err = -EIO;
 
-	/* iget_locked takes unsigned long; reject inos that would truncate */
-	if (ino > (u64)(unsigned long)-1)
-		return ERR_PTR(-EOVERFLOW);
+	/* The bit in users may belong to another mount by now */
+	if (unlikely(daxfs_fenced(info)))
+		return ERR_PTR(-EIO);
 
-	inode = iget_locked(sb, ino);
+	inode = iget_locked(sb, DAXFS_CHILD_INO(child));
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-
-	if (!(inode_state_read_once(inode) & I_NEW))
-		return inode;
-
-	di = DAXFS_I(inode);
-
-	if (info->base_inodes && daxfs_valid_base_ino(info, ino)) {
-		di->raw = &info->base_inodes[ino - 1];
-		di->data_offset = le64_to_cpu(di->raw->data_offset);
+	if (!(inode_state_read_once(inode) & I_NEW)) {
+		if (inode->i_generation == gen)
+			return inode;
+		iput(inode);
+		return ERR_PTR(-ESTALE);
 	}
 
-	/* Check overlay first */
-	if (info->overlay) {
-		struct daxfs_ovl_inode_entry *oie;
+	entry = daxfs_tree_inode(info, inode->i_ino);
+	if (!entry)
+		goto fail;
 
-		oie = daxfs_overlay_get_inode(info, ino);
-		if (oie) {
-			mode = le32_to_cpu(oie->mode);
-			size = le64_to_cpu(oie->size);
-			uid = le32_to_cpu(oie->uid);
-			gid = le32_to_cpu(oie->gid);
-			nlink = le32_to_cpu(oie->nlink);
-			mtime = READ_ONCE(oie->mtime);
-			ctime = READ_ONCE(oie->ctime);
-			goto found;
-		}
+	/* An inode is only used again if nobody has it once its names are gone */
+	daxfs_change64(&entry->users, 0, BIT_ULL(info->idx));
+	if (!daxfs_load32(&entry->nlink) || daxfs_load32(&entry->gen) != gen) {
+		err = -ESTALE;
+		goto fail_user;
 	}
 
-	/* Base image lookup */
-	if (di->raw) {
-		mode = le32_to_cpu(di->raw->mode);
-		size = le64_to_cpu(di->raw->size);
-		uid = le32_to_cpu(di->raw->uid);
-		gid = le32_to_cpu(di->raw->gid);
-		nlink = le32_to_cpu(di->raw->nlink);
-		mtime = di->raw->mtime;
-		ctime = di->raw->ctime;
-		goto found;
-	}
+	DAXFS_I(inode)->entry = entry;
+	inode->i_generation = gen;
+	daxfs_refresh_inode(inode);
+	/* Access times are not stored: reads must not write to shared memory */
+	inode_set_atime_to_ts(inode, inode_get_mtime(inode));
 
-	/* Not found */
-	iget_failed(inode);
-	return ERR_PTR(-ENOENT);
-
-found:
-	inode->i_mode = mode;
-	inode->i_uid = make_kuid(&init_user_ns, uid);
-	inode->i_gid = make_kgid(&init_user_ns, gid);
-	inode->i_size = size;
-	daxfs_update_blocks(inode);
-	set_nlink(inode, nlink);
-
-	/* atime is not stored: reads must not write to shared memory */
-	inode_set_atime_to_ts(inode,
-		inode_set_mtime_to_ts(inode, daxfs_decode_time(mtime)));
-	inode_set_ctime_to_ts(inode, daxfs_decode_time(ctime));
-
-	switch (mode & S_IFMT) {
+	switch (inode->i_mode & S_IFMT) {
 	case S_IFREG:
 		inode->i_op = &daxfs_file_inode_ops;
 		inode->i_fop = &daxfs_file_ops;
-		inode->i_mapping->a_ops = &daxfs_aops;
 		break;
 	case S_IFDIR:
 		inode->i_op = &daxfs_dir_inode_ops;
@@ -131,94 +136,110 @@ found:
 		break;
 	case S_IFLNK:
 		inode->i_op = &daxfs_symlink_inode_ops;
-		/* Check overlay for symlink target (stored in data page 0) */
-		if (info->overlay) {
-			void *page = daxfs_overlay_get_page(info, ino, 0);
-
-			if (page) {
-				inode->i_link = page;
-				goto done;
-			}
-		}
-		/* Fall back to base image */
-		if (di->raw && size > 0) {
-			u64 symlink_offset = le64_to_cpu(info->super->base_offset) +
-					     di->data_offset;
-			char *target;
-
-			/*
-			 * Validate: symlink target must fit within the
-			 * mapped region (size+1 for null terminator).
-			 */
-			target = daxfs_mem_ptr(info, symlink_offset, size + 1);
-			if (!target || target[size] != '\0') {
-				iget_failed(inode);
-				return ERR_PTR(-EIO);
-			}
-			inode->i_link = target;
-		}
-		break;
+		inode->i_link = (char *)daxfs_tree_get_link(info, entry);
+		if (inode->i_link)
+			break;
+		fallthrough;
 	default:
-		break;
+		pr_err_ratelimited("daxfs: bad inode %llu\n",
+				   DAXFS_CHILD_INO(child));
+		DAXFS_I(inode)->entry = NULL;
+		inode->i_link = NULL;
+		goto fail_user;
 	}
 
-done:
 	unlock_new_inode(inode);
 	return inode;
+
+fail_user:
+	drop_user(info, entry);
+fail:
+	iget_failed(inode);
+	return ERR_PTR(err);
 }
 
-/*
- * Get the overlay entry of an inode. An inode that so far only lives in the
- * base image gets one from its current VFS state.
- */
-struct daxfs_ovl_inode_entry *daxfs_copy_up_inode(struct inode *inode)
+void daxfs_evict_inode(struct inode *inode)
 {
-	struct daxfs_info *info = DAXFS_SB(inode->i_sb);
-	struct daxfs_ovl_inode_entry *oie, ie;
-	int ret;
+	struct daxfs_inode_info *di = DAXFS_I(inode);
 
-	oie = daxfs_overlay_get_inode(info, inode->i_ino);
-	if (oie)
-		return oie;
+	truncate_inode_pages_final(&inode->i_data);
+	clear_inode(inode);
+	if (di->entry)
+		drop_user(DAXFS_SB(inode->i_sb), di->entry);
+}
 
-	ie.type = cpu_to_le32(DAXFS_OVL_INODE);
-	ie.mode = cpu_to_le32(inode->i_mode);
-	ie.uid = cpu_to_le32(from_kuid(&init_user_ns, inode->i_uid));
-	ie.gid = cpu_to_le32(from_kgid(&init_user_ns, inode->i_gid));
-	ie.size = cpu_to_le64(i_size_read(inode));
-	ie.nlink = cpu_to_le32(inode->i_nlink);
-	ie.flags = 0;
-	ie.mtime = daxfs_encode_time(inode_get_mtime(inode));
-	ie.ctime = daxfs_encode_time(inode_get_ctime(inode));
+/* Do not keep a file in memory that another kernel has deleted */
+int daxfs_drop_inode(struct inode *inode)
+{
+	struct daxfs_inode_entry *entry = DAXFS_I(inode)->entry;
 
-	ret = daxfs_overlay_insert_inode(info, inode->i_ino, &ie);
-	if (ret && ret != -EEXIST)
-		return ERR_PTR(ret);
-	oie = daxfs_overlay_get_inode(info, inode->i_ino);
-	return oie ? oie : ERR_PTR(-EIO);
+	return !inode->i_nlink || inode_unhashed(inode) || !entry ||
+	       !daxfs_load32(&entry->nlink);
 }
 
 /*
- * Set the ATTR_MTIME and ATTR_CTIME given in @flags to the current time. The
- * change that calls for it is already made, so with no room left for an
- * overlay entry the time stays in memory.
+ * A name that another kernel has deleted stays in the dcache here until
+ * someone looks it up, and its inode takes up space all that time.
  */
+void daxfs_prune_unlinked(struct super_block *sb)
+{
+	struct inode *inode, *prev = NULL;
+
+	spin_lock(&sb->s_inode_list_lock);
+	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+		struct daxfs_inode_entry *entry;
+
+		spin_lock(&inode->i_lock);
+		entry = DAXFS_I(inode)->entry;
+		if ((inode_state_read_once(inode) &
+		     (I_NEW | I_FREEING | I_WILL_FREE)) ||
+		    !entry || daxfs_load32(&entry->nlink)) {
+			spin_unlock(&inode->i_lock);
+			continue;
+		}
+		__iget(inode);
+		spin_unlock(&inode->i_lock);
+		spin_unlock(&sb->s_inode_list_lock);
+
+		d_prune_aliases(inode);
+		iput(prev);
+		prev = inode;
+		cond_resched();
+
+		spin_lock(&sb->s_inode_list_lock);
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+	iput(prev);
+}
+
+/* Set the ATTR_MTIME and ATTR_CTIME given in @flags to the current time */
 void daxfs_touch(struct inode *inode, int flags)
 {
-	struct daxfs_ovl_inode_entry *oie = daxfs_copy_up_inode(inode);
+	struct daxfs_inode_entry *entry = DAXFS_I(inode)->entry;
 	struct timespec64 now = current_time(inode);
 
-	/* The entry goes first, as getattr() copies it to the inode */
-	if (!IS_ERR(oie)) {
-		if (flags & ATTR_MTIME)
-			WRITE_ONCE(oie->mtime, daxfs_encode_time(now));
-		if (flags & ATTR_CTIME)
-			WRITE_ONCE(oie->ctime, daxfs_encode_time(now));
-	}
 	if (flags & ATTR_MTIME)
-		inode_set_mtime_to_ts(inode, now);
+		WRITE_ONCE(entry->mtime, daxfs_encode_time(now));
 	if (flags & ATTR_CTIME)
-		inode_set_ctime_to_ts(inode, now);
+		WRITE_ONCE(entry->ctime, daxfs_encode_time(now));
+	daxfs_entry_changed(entry);
+}
+
+int daxfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+		  struct kstat *stat, u32 request_mask,
+		  unsigned int query_flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+
+	daxfs_refresh_inode(inode);
+	generic_fillattr(idmap, request_mask, inode, stat);
+	return 0;
+}
+
+int daxfs_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
+{
+	refresh_perms(inode);
+	return generic_permission(idmap, inode, mask);
 }
 
 int __init daxfs_inode_cache_init(void)
@@ -228,12 +249,12 @@ int __init daxfs_inode_cache_init(void)
 					       0,
 					       SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT,
 					       daxfs_inode_init_once);
-	if (!daxfs_inode_cachep)
-		return -ENOMEM;
-	return 0;
+	return daxfs_inode_cachep ? 0 : -ENOMEM;
 }
 
 void daxfs_inode_cache_destroy(void)
 {
+	/* Inodes are freed after a grace period */
+	rcu_barrier();
 	kmem_cache_destroy(daxfs_inode_cachep);
 }
