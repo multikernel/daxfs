@@ -91,6 +91,7 @@ static struct dentry *daxfs_lookup(struct inode *dir, struct dentry *dentry,
 	u64 child = DAXFS_CHILD_NONE, last;
 	struct inode *inode;
 
+	/* So no dentry has such a name, and nothing else has to check */
 	if (dentry->d_name.len > DAXFS_NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
 
@@ -118,8 +119,6 @@ static int try_new_inode(struct inode *dir, struct dentry *dentry, umode_t mode,
 	struct inode *inode;
 	int ret;
 
-	if (dentry->d_name.len > DAXFS_NAME_MAX)
-		return -ENAMETOOLONG;
 	if (name_reserved(dir, &dentry->d_name))
 		return -EPERM;
 
@@ -327,8 +326,6 @@ static int try_rename(struct inode *old_dir, struct dentry *old_dentry,
 
 	if (flags & ~RENAME_NOREPLACE)
 		return -EINVAL;
-	if (new_dentry->d_name.len > DAXFS_NAME_MAX)
-		return -ENAMETOOLONG;
 	if (S_ISDIR(inode->i_mode) ||
 	    daxfs_entry_has_flag(entry, DAXFS_INODE_HARDLINK))
 		return -EXDEV;
@@ -493,16 +490,6 @@ retry:
 		}
 		inode = d_inode(dentry);
 		spin_unlock(&dentry->d_lock);
-	}
-
-	if (name->len > DAXFS_NAME_MAX) {
-		if (!inode)
-			return 1;
-		if (flags & LOOKUP_RCU)
-			return -ECHILD;
-		if (unlikely(daxfs_dentry_seq_changed(dentry, seq)))
-			goto retry;
-		return 0;
 	}
 
 	daxfs_tree_lookup(info, dir->i_ino, name->name, name->len, &child);

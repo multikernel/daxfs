@@ -271,6 +271,5 @@ struct daxfs_set {
 #define DAXFS_PIN_READ		1U
 #define DAXFS_PIN_WRITE		(1U << 16)
 #define DAXFS_PIN_WRITERS(v)	((v) >> 16)
-#define DAXFS_PIN_READERS(v)	((v) & 0xffff)
 
 #endif /* _DAXFS_FORMAT_H */
