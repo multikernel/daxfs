@@ -447,7 +447,9 @@ t_mkdaxfs() {
     same "$(ls -A "$MNT")" file && echo data > "$MNT/file" && sync -f "$MNT" &&
         same "$(cat "$src/file")" data || return 1
     fails_with "too small" "$MKDAXFS" -d "$src" -H "$HEAP_DEV" -m "$MNT" -s 100K &&
-        fails_with "more than" "$MKDAXFS" -d "$SRC" -H "$HEAP_DEV" -m "$MNT" -i 10
+        fails_with "more than" "$MKDAXFS" -d "$SRC" -H "$HEAP_DEV" -m "$MNT" -i 10 &&
+        fails_with "needs -m" "$MKDAXFS" -d "$SRC" -H "$HEAP_DEV" &&
+        fails_with "only goes with" "$MKDAXFS" -d "$SRC" -D /dev/null -m "$MNT"
 }
 
 t_large_dir() {

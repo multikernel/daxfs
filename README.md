@@ -36,7 +36,7 @@ Linux 6.8 or later is needed.
 # Put a region in front of /srv/data and mount it
 mkdaxfs -d /srv/data -H /dev/dma_heap/system -m /mnt
 
-# The same in memory at a known address, which other kernels can mount too
+# The same in memory at a known address, which mount and other kernels can use
 mkdaxfs -d /srv/data -D /dev/mem -p 0x100000000 -s 1G
 mount -t daxfs -o phys=0x100000000,size=0x40000000,export=/srv/data none /mnt
 
@@ -57,7 +57,7 @@ To reboot or to start over, unmount everything, which writes back all changes, a
 | `-D, --dax PATH` | Use a device, such as `/dev/dax0.0` or `/dev/lazy_cma` |
 | `-p, --phys ADDR` | Use memory at this address, with `-D /dev/mem` |
 | `-s, --size SIZE` | Size of the region (default: enough to cache all files, about 1.5 times their size) |
-| `-m, --mountpoint DIR` | Mount it there, and do the disk I/O from this mount |
+| `-m, --mountpoint DIR` | Mount memory from a heap there, and do the disk I/O from this mount. It would be freed when `mkdaxfs` ends otherwise. For a device, use `mount` as above |
 | `-i, --inodes N` | Room for this many files and names (default: one per 8 KB of the region) |
 | `-n, --participants N` | How many mounts can share the region (default 16, at most 63) |
 
