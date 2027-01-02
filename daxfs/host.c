@@ -958,6 +958,7 @@ static int sync_size(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 struct dirty_page {
 	u64 tag;
 	u64 slot;
+	bool flushing;
 };
 
 struct dirty_inode {
@@ -976,10 +977,44 @@ struct flush {
 	int err;
 };
 
+/*
+ * Keep a page in its slot and mark it clean. Returns false if it is gone: a
+ * write that did not change anything can have had it pinned when it was
+ * collected, and the slot may have been given to another page since then.
+ */
+static bool start_flush(struct daxfs_info *info, struct dirty_page *page)
+{
+	struct daxfs_slot *s = daxfs_cache_slot(info, page->slot);
+	u64 old, cur = daxfs_load64(&s->state);
+
+	do {
+		old = cur;
+		/* With the flag set, an eviction that has begun gives up */
+		if (DAXFS_SLOT_STATE(old) != DAXFS_SLOT_VALID &&
+		    DAXFS_SLOT_STATE(old) != DAXFS_SLOT_EVICTING)
+			return false;
+		cur = daxfs_cas64(&s->state, old, old | DAXFS_SLOT_FLUSHING);
+	} while (cur != old);
+
+	page->flushing = daxfs_load64(&s->tag) == page->tag;
+	daxfs_change64(&s->state, page->flushing ? DAXFS_SLOT_DIRTY :
+						   DAXFS_SLOT_FLUSHING, 0);
+	return page->flushing;
+}
+
+static void end_flush(struct daxfs_info *info, struct dirty_page *page,
+		      bool failed)
+{
+	if (page->flushing)
+		daxfs_change64(&daxfs_cache_slot(info, page->slot)->state,
+			       DAXFS_SLOT_FLUSHING,
+			       failed ? DAXFS_SLOT_DIRTY : 0);
+	page->flushing = false;
+}
+
 static int write_page(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 		      struct file *file, struct dirty_page *page)
 {
-	struct daxfs_slot *s = daxfs_cache_slot(info, page->slot);
 	loff_t start = DAXFS_TAG_PGOFF(page->tag) << PAGE_SHIFT, pos = start;
 	u64 end;
 	ssize_t n;
@@ -989,7 +1024,8 @@ static int write_page(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	 * From here on, a change sets DIRTY again. The size is read after
 	 * that: see write_some() for the other side.
 	 */
-	daxfs_change64(&s->state, DAXFS_SLOT_DIRTY, DAXFS_SLOT_FLUSHING);
+	if (!start_flush(info, page))
+		return 0;
 	for (;;) {
 		end = min_t(u64, daxfs_load64(&entry->size), start + PAGE_SIZE);
 		if (end <= daxfs_load64(&entry->host_valid))
@@ -1018,10 +1054,10 @@ static int flush_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	int ret = 0;
 
 	if (!daxfs_load32(&entry->nlink) && !daxfs_load64(&entry->users)) {
-		for (i = 0; i < count; i++)
-			daxfs_change64(&daxfs_cache_slot(info,
-							 pages[i].slot)->state,
-				       DAXFS_SLOT_DIRTY, 0);
+		for (i = 0; i < count; i++) {
+			start_flush(info, &pages[i]);
+			end_flush(info, &pages[i], false);
+		}
 		return 0;
 	}
 
@@ -1058,8 +1094,7 @@ static int flush_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	fput(file);
 
 	for (i = 0; i < done; i++)
-		daxfs_change64(&daxfs_cache_slot(info, pages[i].slot)->state,
-			       DAXFS_SLOT_FLUSHING, ret ? DAXFS_SLOT_DIRTY : 0);
+		end_flush(info, &pages[i], ret);
 	return ret;
 }
 
@@ -1250,7 +1285,9 @@ static int collect_dirty(struct daxfs_info *info, struct flush *f)
 
 		if (!(slot % 1024))
 			cond_resched();
-		if (DAXFS_SLOT_STATE(state) != DAXFS_SLOT_VALID ||
+		/* An eviction finds out late that a page became dirty */
+		if ((DAXFS_SLOT_STATE(state) != DAXFS_SLOT_VALID &&
+		     DAXFS_SLOT_STATE(state) != DAXFS_SLOT_EVICTING) ||
 		    (!(state & DAXFS_SLOT_DIRTY) &&
 		     !daxfs_cache_has_writers(info, slot)))
 			continue;
