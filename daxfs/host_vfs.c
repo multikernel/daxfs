@@ -97,11 +97,28 @@ static int host_vfs_rename(struct mnt_idmap *idmap,
 	return vfs_rename(&rd);
 }
 
-struct file *host_open(struct daxfs_host *host, const char *path,
-		       int flags, umode_t mode)
+/*
+ * The path comes from the region, which other kernels can write to. The tree has
+ * no mounts, symlinks to directories or special files on the way to a file, so
+ * a path that leads to one is wrong. Merely opening a device could do harm.
+ */
+struct file *host_open(struct daxfs_host *host, const char *path, int flags)
 {
-	return file_open_root(&host->root, path,
-			      flags | O_NOFOLLOW | O_LARGEFILE, mode);
+	struct path found;
+	struct file *file;
+	int ret;
+
+	ret = vfs_path_lookup(host->root.dentry, host->root.mnt, path,
+			      LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV, &found);
+	if (ret)
+		return ERR_PTR(ret);
+	if (d_is_special(found.dentry))
+		file = ERR_PTR(-EIO);
+	else
+		file = file_open_root(&found, "",
+				      flags | O_NOFOLLOW | O_LARGEFILE, 0);
+	path_put(&found);
+	return file;
 }
 
 u64 host_ino(const struct path *path)
@@ -120,9 +137,9 @@ static struct file *open_parent(struct daxfs_host *host, char **path)
 	struct file *dir;
 
 	if (!slash)
-		return host_open(host, ".", O_RDONLY | O_DIRECTORY, 0);
+		return host_open(host, ".", O_RDONLY | O_DIRECTORY);
 	*slash = '\0';
-	dir = host_open(host, *path, O_RDONLY | O_DIRECTORY, 0);
+	dir = host_open(host, *path, O_RDONLY | O_DIRECTORY);
 	*slash = '/';
 	*path = slash + 1;
 	return dir;
@@ -254,6 +271,29 @@ int host_remove(struct daxfs_host *host, char *path)
 		ret = vfs_unlink(idmap, file_inode(c.dir), c.dentry, NULL);
 	end_change(host, &c);
 	return ret;
+}
+
+/* Create an empty file, in place of one that is there already */
+struct file *host_create(struct daxfs_host *host, char *path)
+{
+	char *name = path;
+	struct file *dir, *file;
+	int ret;
+
+	dir = open_parent(host, &name);
+	if (IS_ERR(dir))
+		return dir;
+	do {
+		file = file_open_root(&dir->f_path, name,
+				      O_RDWR | O_CREAT | O_EXCL | O_LARGEFILE,
+				      0600);
+		if (file != ERR_PTR(-EEXIST))
+			break;
+		/* Made by a kernel that died before it could record it */
+		ret = host_remove(host, path);
+	} while (!ret);
+	fput(dir);
+	return file;
 }
 
 int host_rename(struct daxfs_host *host, char *from, char *to)

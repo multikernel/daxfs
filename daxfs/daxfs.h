@@ -131,6 +131,7 @@ int daxfs_validate_super(struct daxfs_info *info);
  */
 struct daxfs_inode_entry *daxfs_tree_inode(struct daxfs_info *info, u64 ino);
 struct daxfs_dirent_entry *daxfs_tree_name(struct daxfs_info *info, u64 nr);
+u32 daxfs_tree_copy_name(const struct daxfs_dirent_entry *de, char *name);
 struct daxfs_dirent_entry *daxfs_tree_lookup(struct daxfs_info *info, u64 dir,
 					     const char *name, u32 len,
 					     u64 *child);

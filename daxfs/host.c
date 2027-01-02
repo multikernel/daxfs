@@ -49,26 +49,23 @@ char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	*pos = '\0';
 	while (where || le64_to_cpu(entry->ino) != DAXFS_ROOT_INO) {
 		struct daxfs_dirent_entry *de;
-		char staged[64];
-		const char *name;
+		char name[DAXFS_NAME_MAX];
 		u32 len;
 
 		if (where == DAXFS_HOST_NONE)
 			return ERR_PTR(-ENOENT);
 		if (where == DAXFS_HOST_STAGED) {
 			de = NULL;
-			name = staged;
-			len = scnprintf(staged, sizeof(staged),
+			len = scnprintf(name, sizeof(name),
 					DAXFS_STAGE_DIR "/%llx-%llu.%u",
 					le64_to_cpu(info->super->fsid),
 					le64_to_cpu(entry->ino),
 					le32_to_cpu(entry->gen));
 		} else {
 			de = daxfs_tree_name(info, where);
-			if (!de)
+			len = de ? daxfs_tree_copy_name(de, name) : 0;
+			if (!len)
 				return ERR_PTR(-EIO);
-			name = de->name;
-			len = le32_to_cpu(de->name_len);
 		}
 
 		if (pos - buf < len + 1)
@@ -102,7 +99,7 @@ struct file *open_host_file(struct daxfs_info *info,
 
 	down_read(&host->names_lock);
 	path = host_path(info, entry, daxfs_load64(&entry->host_name), buf);
-	file = IS_ERR(path) ? ERR_CAST(path) : host_open(host, path, flags, 0);
+	file = IS_ERR(path) ? ERR_CAST(path) : host_open(host, path, flags);
 	up_read(&host->names_lock);
 
 	/* Someone may have changed the directory behind our back */
@@ -352,11 +349,14 @@ static int make_staged(struct daxfs_info *info, struct daxfs_inode_entry *entry)
 	if (S_ISLNK(le32_to_cpu(entry->mode))) {
 		const char *target = daxfs_tree_get_link(info, entry);
 
-		ret = target ? host_make(host, path, target, &ino) : -EIO;
+		/* A copy, so that it cannot lose its end while it is used */
+		if (!target || strscpy(host->path2, target, PATH_MAX) < 0)
+			return -EIO;
+		ret = host_make(host, path, host->path2, &ino);
 		if (ret)
 			return ret;
 	} else {
-		file = host_open(host, path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		file = host_create(host, path);
 		if (IS_ERR(file))
 			return PTR_ERR(file);
 		ino = host_ino(&file->f_path);
@@ -913,7 +913,7 @@ static int flush_dir(struct daxfs_info *info, unsigned long ino)
 		if (IS_ERR(path))
 			return 0;
 	}
-	dir = host_open(info->host, path, O_RDONLY | O_DIRECTORY, 0);
+	dir = host_open(info->host, path, O_RDONLY | O_DIRECTORY);
 	if (IS_ERR(dir))
 		return PTR_ERR(dir);
 	if (entry)
