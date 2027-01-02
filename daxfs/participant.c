@@ -184,8 +184,8 @@ static void recover_locked_inode(struct daxfs_info *info,
 		if (!nlink)
 			daxfs_add64(&info->super->unlink_count, 1);
 	}
-	daxfs_store32(&entry->flags,
-		      daxfs_load32(&entry->flags) & ~DAXFS_INODE_FREE);
+	if (daxfs_entry_has_flag(entry, DAXFS_INODE_FREE))
+		daxfs_add32(&entry->flags, -DAXFS_INODE_FREE);
 	daxfs_entry_changed(entry);
 	daxfs_publish64(&entry->lock, 0);
 }

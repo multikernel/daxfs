@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * daxfs storage, shared by host.c, host_vfs.c and fill.c
+ * daxfs storage, shared by host.c, host_vfs.c, fill.c and takeover.c
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
@@ -30,7 +30,7 @@ struct daxfs_host {
 struct file *host_open(struct daxfs_host *host, const char *path,
 		       int flags, umode_t mode);
 u64 host_ino(const struct path *path);
-u64 host_ino_at(struct daxfs_host *host, char *path);
+u64 host_ino_at(struct daxfs_host *host, char *path, bool *is_dir);
 int host_make(struct daxfs_host *host, char *path, const char *target,
 	      u64 *ino);
 int host_remove(struct daxfs_host *host, char *path);
@@ -40,11 +40,18 @@ int host_setattr(const struct path *path, struct iattr *attr);
 int host_truncate(struct file *file, loff_t size);
 
 /* host.c */
+char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		u64 where, char *buf);
+bool host_file_at(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		  u64 where, char *buf);
 struct file *open_host_file(struct daxfs_info *info,
 			    struct daxfs_inode_entry *entry, int flags,
 			    char *buf);
 
 /* fill.c */
 int daxfs_run_fill(void *arg);
+
+/* takeover.c */
+int daxfs_take_over(struct daxfs_info *info);
 
 #endif /* _DAXFS_HOST_H */
