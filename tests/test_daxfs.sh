@@ -61,6 +61,8 @@ setup() {
 make_source() {
     local i
 
+    # Nothing else may change the directory while it is mounted
+    unmount_all || return 1
     rm -rf "$SRC"
     mkdir -p "$SRC/subdir/deep" "$SRC/scan"
     echo "Hello from the host" > "$SRC/hello.txt"
