@@ -282,10 +282,7 @@ static int make_room(struct daxfs_info *info, u64 tag, int *tries)
 	for (slot = first; slot < first + DAXFS_SET_SLOTS; slot++) {
 		u64 state;
 
-		if (DAXFS_PIN_READERS(daxfs_load32(slot_pins(info, slot) +
-						   info->idx)) ||
-		    DAXFS_PIN_WRITERS(daxfs_load32(slot_pins(info, slot) +
-						   info->idx)))
+		if (daxfs_load32(slot_pins(info, slot) + info->idx))
 			dropped |= daxfs_unmap_slot(info, slot);
 
 		state = daxfs_load64(&daxfs_cache_slot(info, slot)->state);

@@ -118,12 +118,7 @@ int daxfs_mem_init_dmabuf(struct daxfs_info *info, struct file *dmabuf_file);
 int daxfs_mem_init_phys(struct daxfs_info *info, phys_addr_t phys_addr,
 			size_t size);
 void daxfs_mem_exit(struct daxfs_info *info);
-void *daxfs_mem_ptr(struct daxfs_info *info, u64 offset, size_t len);
 phys_addr_t daxfs_mem_phys(struct daxfs_info *info, u64 offset);
-size_t daxfs_copy_to_iter(struct daxfs_info *info, void *src, size_t len,
-			  struct iov_iter *to);
-size_t daxfs_copy_from_iter(struct daxfs_info *info, void *dst, size_t len,
-			    struct iov_iter *from);
 
 /* validate.c */
 int daxfs_validate_super(struct daxfs_info *info);

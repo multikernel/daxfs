@@ -153,8 +153,8 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (ret)
 		return ret;
 
-	info->super = daxfs_mem_ptr(info, 0, sizeof(*info->super));
-	if (!info->super) {
+	info->super = info->mem;
+	if (info->size < sizeof(*info->super)) {
 		pr_err("daxfs: region of %zu bytes is too small\n", info->size);
 		return -EINVAL;
 	}

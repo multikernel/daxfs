@@ -320,6 +320,19 @@ t_refused() {
         fails_with "not permitted" mknod "$MNT/null" c 1 3
 }
 
+t_long_names() {
+    local max long
+
+    max=$(printf 'n%.0s' {1..255})
+    long=${max}n
+    echo x > "$MNT/$max" && [ "$(cat "$MNT/$max")" = x ] || return 1
+    fails_with "too long" touch "$MNT/$long" &&
+        fails_with "too long" mkdir "$MNT/$long" &&
+        fails_with "too long" ln -s x "$MNT/$long" &&
+        fails_with "too long" mv -T "$MNT/$max" "$MNT/$long" &&
+        fails_with "too long" stat "$MNT/$long" && rm "$MNT/$max"
+}
+
 t_readdir_recreated() {
     local d="$MNT/scan"
 
@@ -627,6 +640,7 @@ main() {
     check "Hard links that came with the directory" t_hard_links
     check "mv copies a directory" t_move_directory
     check "Special files and .daxfs are refused" t_refused
+    check "Names that are too long are refused" t_long_names
 
     make_source
     check "Create a region with few inodes" mount_region "$SRC" -s 32M -i 4000

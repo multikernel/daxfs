@@ -22,6 +22,13 @@
 /* Written as one unit, so a log line does not get mixed up with another */
 #define WRITE_PAGES	16
 
+/*
+ * Copies between the cache and userspace use _copy_to_iter() and
+ * _copy_from_iter(), like drivers/dax/super.c, and never cross a page. Without
+ * the underscore, hardened usercopy would look up the vmap area of the region,
+ * which takes a spinlock and can be slow as the region is large.
+ */
+
 static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -45,8 +52,8 @@ static ssize_t daxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			err = slot;
 			break;
 		}
-		copied = daxfs_copy_to_iter(info, daxfs_cache_data(info, slot) +
-						  offset_in_page(pos), len, to);
+		copied = _copy_to_iter(daxfs_cache_data(info, slot) +
+				       offset_in_page(pos), len, to);
 		daxfs_cache_put(info, slot, false);
 		pos += copied;
 		if (copied != len) {
@@ -97,9 +104,8 @@ static size_t copy_to_slots(struct daxfs_info *info, s64 *slots, loff_t pos,
 		size_t chunk = min(len - done, PAGE_SIZE - off);
 		size_t copied;
 
-		copied = daxfs_copy_from_iter(info,
-				daxfs_cache_data(info, slots[page]) + off,
-				chunk, from);
+		copied = _copy_from_iter(daxfs_cache_data(info, slots[page]) +
+					 off, chunk, from);
 		done += copied;
 		if (copied != chunk)
 			break;
