@@ -82,7 +82,9 @@ struct daxfs_super {
 	__le64 host_bavail;
 	__le64 retired;			/* List of names that lookups may still see */
 	__le64 name_epoch;		/* Counts up after names were retired */
-	__u8   reserved2[1792];
+	__le64 move_ino;		/* Its host file is being renamed, 0 if none */
+	__le64 move_to;			/* Reference to the name that it gets */
+	__u8   reserved2[1776];
 
 	struct daxfs_participant participants[64];
 };
