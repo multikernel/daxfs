@@ -35,14 +35,8 @@
  * ============================================================================
  */
 
-/*
- * Write the path below the export directory of an inode that is at @where, see
- * DAXFS_HOST_*. The inode does not matter if this is a name. Returns a pointer
- * into @buf, which has PATH_MAX bytes, or -ENOENT if a parent is not on the host
- * yet.
- */
-char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
-		u64 where, char *buf)
+static char *build_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+			u64 where, char *buf)
 {
 	char *pos = buf + PATH_MAX - 1;
 
@@ -89,6 +83,26 @@ char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	if (!*pos)
 		*--pos = '.';
 	return pos;
+}
+
+/*
+ * Write the path below the export directory of an inode that is at @where, see
+ * DAXFS_HOST_*. The inode does not matter if this is a name. Returns a pointer
+ * into @buf, which has PATH_MAX bytes, or -ENOENT if a parent is not on the host
+ * yet.
+ */
+char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		u64 where, char *buf)
+{
+	char *path;
+	u64 epoch;
+
+	/* The fill thread can be here while the flush thread frees names */
+	do {
+		epoch = daxfs_names_begin(info);
+		path = build_path(info, entry, where, buf);
+	} while (daxfs_names_reused(info, epoch));
+	return path;
 }
 
 /* Is the host file of @entry at @where? */
@@ -1088,9 +1102,12 @@ static void flush_all(struct daxfs_info *info)
 				      f.inodes[i].change);
 	/* Until then, a crash can bring back what was deleted */
 	if (synced) {
-		/* A deleted directory goes after its names */
-		daxfs_tree_reclaim_names(info);
+		/*
+		 * A deleted inode refers to its last name, so it goes first. A
+		 * directory goes with the next flush, when its names are gone.
+		 */
 		reclaim_inodes(info);
+		daxfs_tree_reclaim_names(info);
 	}
 	store_host_space(info);
 out:
@@ -1158,26 +1175,19 @@ int daxfs_sync(struct daxfs_info *info)
 }
 
 /*
- * Wait until there is something on @stack, which is free_inode or free_name.
- * Returns false if there is nothing to wait for, or not until @deadline. Do
- * not call it with info->srcu or a lock held.
+ * Get deleted inodes or names back on @stack, which is free_inode or free_name.
+ * Returns false if there are none. Do not call this with a lock held.
  */
-bool daxfs_wait_reclaim(struct daxfs_info *info, const __le64 *stack,
-			unsigned long deadline)
+bool daxfs_reclaim(struct daxfs_info *info, const __le64 *stack)
 {
-	while (time_before(jiffies, deadline)) {
+	int tries;
+
+	/* Others may be faster to take what a flush has freed */
+	for (tries = 0; tries < 3; tries++) {
 		if (daxfs_sync(info))
 			return false;
 		if (daxfs_load64(stack) & DAXFS_FREE_MASK)
 			return true;
-		if (!daxfs_load64(&info->super->retired))
-			break;
-		do {
-			if (fatal_signal_pending(current))
-				return false;
-			msleep(20);
-		} while (!daxfs_names_unseen(info) &&
-			 time_before(jiffies, deadline));
 	}
 	pr_warn_ratelimited("daxfs: no room for more names and inodes, see -i of mkdaxfs\n");
 	return false;
@@ -1257,8 +1267,6 @@ int daxfs_host_start(struct daxfs_info *info, const char *path)
 	daxfs_store64(&info->super->host_unclean, 1);
 	smp_mb();
 	store_host_space(info);
-	/* The last one may have died between retiring names and this */
-	daxfs_add64(&info->super->name_epoch, 1);
 
 	host->fill_thread = kthread_run(daxfs_run_fill, info, "daxfs-fill");
 	if (IS_ERR(host->fill_thread)) {

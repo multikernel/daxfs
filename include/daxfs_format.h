@@ -42,8 +42,7 @@
 struct daxfs_participant {
 	__le64 id;		/* 0 if free, with DAXFS_ID_DEAD until recovered */
 	__le64 beat;		/* Counts up while the participant lives */
-	__le64 epoch;		/* It is done with names retired before this name_epoch */
-	__u8   reserved[8];
+	__u8   reserved[16];
 };
 
 struct daxfs_super {
@@ -85,8 +84,8 @@ struct daxfs_super {
 	__le64 host_blocks;		/* Space on the host, in block_size units */
 	__le64 host_bfree;
 	__le64 host_bavail;
-	__le64 retired;			/* List of names that lookups may still see */
-	__le64 name_epoch;		/* Counts up after names were retired */
+	__le64 retired;			/* List of names that inodes may still refer to */
+	__le64 name_epoch;		/* Counts up before names are used again */
 	__le64 host_unclean;		/* Not 0 until the disk I/O ends cleanly */
 	__u8   reserved2[1776];
 
@@ -104,13 +103,15 @@ _Static_assert(sizeof(struct daxfs_super) == 4096, "superblock is 4 KB");
  * head of the chain of their bucket, with a cmpxchg.
  *
  * A deleted name is a directory entry without a child. Only the participant
- * that does the disk I/O takes them out, in these steps, as lookups take no
- * locks:
+ * that does the disk I/O takes them out, in these steps:
  *
  * 1. Remove it from its bucket and its directory, and put it on retired.
- * 2. Increment name_epoch. Each participant waits for its own lookups, and
- *    then stores the new value in its epoch.
- * 3. When all have, put it on free_name.
+ * 2. Increment name_epoch.
+ * 3. Put it on free_name, unless an inode still refers to it.
+ *
+ * Lookups take no locks, so they may be at an entry while it is used for
+ * another name. They read name_epoch before and after, and start over if it has
+ * changed.
  */
 
 struct daxfs_bucket {

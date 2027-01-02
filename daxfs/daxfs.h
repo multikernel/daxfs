@@ -11,7 +11,6 @@
 #include <linux/dma-buf.h>
 #include <linux/iosys-map.h>
 #include <linux/mutex.h>
-#include <linux/srcu.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
@@ -72,11 +71,6 @@ struct daxfs_info {
 	wait_queue_head_t fill_wait;
 	wait_queue_head_t flush_wait;
 
-	struct srcu_struct srcu;	/* Held by who uses names of the tree */
-	struct delayed_work epoch_work;
-	unsigned long srcu_cookie;
-	u64 epoch_wait;			/* To report once srcu_cookie is over */
-
 	struct delayed_work housekeeping;
 	u64 unlink_seen;
 	struct {
@@ -136,13 +130,15 @@ int daxfs_validate_super(struct daxfs_info *info);
 
 /*
  * tree.c: inodes and names. A name can be used for something else once it is
- * deleted, so hold info->srcu or the lock of its directory while using it. The
- * flush thread need not, as it is the one that makes them available.
+ * deleted, so hold the lock of its directory while using it, or check with
+ * daxfs_names_reused() afterwards. The flush thread need not, as it is the one
+ * that makes them available, and nor does who got it from a locked inode.
  */
 struct daxfs_inode_entry *daxfs_tree_inode(struct daxfs_info *info, u64 ino);
 struct daxfs_dirent_entry *daxfs_tree_name(struct daxfs_info *info, u64 nr);
 struct daxfs_dirent_entry *daxfs_tree_lookup(struct daxfs_info *info, u64 dir,
-					     const char *name, u32 len);
+					     const char *name, u32 len,
+					     u64 *child);
 struct daxfs_dirent_entry *daxfs_tree_get_name(struct daxfs_info *info,
 					       struct daxfs_inode_entry *dir,
 					       const struct qstr *name);
@@ -168,6 +164,20 @@ static inline u64 daxfs_name_nr(struct daxfs_info *info,
 				const struct daxfs_dirent_entry *de)
 {
 	return de - info->names + 1;
+}
+
+/* Call before looking at names without a lock */
+static inline u64 daxfs_names_begin(struct daxfs_info *info)
+{
+	return daxfs_observe64(&info->super->name_epoch);
+}
+
+/* Can what was read since daxfs_names_begin() belong to another name? */
+static inline bool daxfs_names_reused(struct daxfs_info *info, u64 epoch)
+{
+	/* Pairs with the cmpxchg that raises it, before names are used again */
+	smp_rmb();
+	return daxfs_load64(&info->super->name_epoch) != epoch;
 }
 
 /* Is this, which can be DAXFS_HOST_*, the number of a name? */
@@ -200,7 +210,6 @@ int daxfs_join(struct daxfs_info *info, bool recover);
 void daxfs_leave(struct daxfs_info *info);
 void daxfs_shutdown(struct daxfs_info *info);
 bool daxfs_fenced(struct daxfs_info *info);
-bool daxfs_names_unseen(struct daxfs_info *info);
 int daxfs_lock(struct daxfs_info *info, __le64 *lock);
 void daxfs_unlock(struct daxfs_info *info, __le64 *lock);
 int daxfs_lock_inodes(struct daxfs_info *info,
@@ -241,9 +250,7 @@ int daxfs_host_start(struct daxfs_info *info, const char *path);
 void daxfs_host_stop(struct daxfs_info *info);
 int daxfs_sync(struct daxfs_info *info);
 
-#define DAXFS_RECLAIM_TIMEOUT	(5 * HZ)
-bool daxfs_wait_reclaim(struct daxfs_info *info, const __le64 *stack,
-			unsigned long deadline);
+bool daxfs_reclaim(struct daxfs_info *info, const __le64 *stack);
 
 /* inode.c */
 struct inode *daxfs_iget(struct super_block *sb, u64 child);

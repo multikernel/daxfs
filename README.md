@@ -114,7 +114,7 @@ A region has a fixed layout, defined in `include/daxfs_format.h`:
 - `flock()` works between kernels. `fcntl()` locks only hold within one
 - No extended attributes or ACLs
 - Access times are not stored, and writes through a shared mapping only update the modification time when a page is first written to
-- The space of a deleted name is used again once all kernels have finished the lookups they were doing. If the region is full, creating a file can wait for this for up to five seconds. A kernel that has crashed holds it up until it is declared dead
+- The space of a deleted name is used again after the next write-back. If the region is full, creating a file waits for it
 - If a symlink is deleted and its inode is used for one with a longer target, the space of the old target is lost until `mkdaxfs` runs again
 - Names have up to 255 bytes and files up to 1G pages, which is 4 TB with 4 KB pages
 - The host directory must keep the inode numbers of its files. Overlayfs does if all layers are on one filesystem

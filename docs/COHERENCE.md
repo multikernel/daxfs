@@ -24,10 +24,11 @@ All access to fields that kernels share goes through the helpers in `daxfs/coher
 | `daxfs_publish64()`, `daxfs_observe64()` | Make data reachable, and follow the pointer to it |
 | `daxfs_load64()`, `daxfs_load32()`, `daxfs_store64()`, `daxfs_store32()` | Single fields, no order |
 
-Two patterns depend on full barriers, and are worth checking when something changes:
+Three patterns depend on barriers, and are worth checking when something changes:
 
 - A kernel that wants to use a page pins its slot and then checks the state. A kernel that wants to evict the page changes the state and then checks for pins. At least one of them sees the other.
 - A kernel that uses an inode sets its bit in `users` and then checks the link count. The flush that frees an inode does so after the link count has become 0, and checks `users`.
+- A kernel that looks up a name without a lock reads `name_epoch` before and after. The flush raises it after it has taken deleted names out of the tree, and before they can be used again. So a lookup that has read from a name that is used again sees another value, and starts over.
 
 ## When a kernel dies
 
