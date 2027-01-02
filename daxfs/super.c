@@ -10,6 +10,7 @@
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/io.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
 #include <linux/seq_file.h>
@@ -290,6 +291,34 @@ static struct file_system_type daxfs_fs_type = {
 	.fs_flags		= FS_RENAME_DOES_D_MOVE,
 };
 
+static void shutdown_sb(struct super_block *sb, void *unused)
+{
+	if (!DAXFS_SB(sb)->host)
+		daxfs_shutdown(DAXFS_SB(sb));
+}
+
+static void sync_host_sb(struct super_block *sb, void *unused)
+{
+	if (DAXFS_SB(sb)->host)
+		daxfs_sync(DAXFS_SB(sb));
+}
+
+/*
+ * The one that does the disk I/O stays, as nobody could take over from it. It
+ * comes last, to write back what the other mounts here leave behind.
+ */
+static int daxfs_reboot(struct notifier_block *nb, unsigned long action,
+			void *data)
+{
+	iterate_supers_type(&daxfs_fs_type, shutdown_sb, NULL);
+	iterate_supers_type(&daxfs_fs_type, sync_host_sb, NULL);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block daxfs_reboot_nb = {
+	.notifier_call = daxfs_reboot,
+};
+
 static int __init daxfs_init(void)
 {
 	int err;
@@ -299,16 +328,25 @@ static int __init daxfs_init(void)
 		return err;
 
 	err = register_filesystem(&daxfs_fs_type);
-	if (err) {
-		daxfs_inode_cache_destroy();
-		return err;
-	}
+	if (err)
+		goto fail_cache;
+
+	err = register_reboot_notifier(&daxfs_reboot_nb);
+	if (err)
+		goto fail_filesystem;
 
 	return 0;
+
+fail_filesystem:
+	unregister_filesystem(&daxfs_fs_type);
+fail_cache:
+	daxfs_inode_cache_destroy();
+	return err;
 }
 
 static void __exit daxfs_exit(void)
 {
+	unregister_reboot_notifier(&daxfs_reboot_nb);
 	unregister_filesystem(&daxfs_fs_type);
 	daxfs_inode_cache_destroy();
 }

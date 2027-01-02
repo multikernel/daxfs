@@ -313,7 +313,7 @@ s64 daxfs_cache_get(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 		struct daxfs_slot *s;
 		u64 state;
 
-		if (unlikely(daxfs_fenced(info)))
+		if (unlikely(daxfs_fenced(info) || READ_ONCE(info->stopping)))
 			return -EIO;
 		slot = find_slot(info, tag);
 		if (slot < 0)
@@ -321,6 +321,10 @@ s64 daxfs_cache_get(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 
 		s = daxfs_cache_slot(info, slot);
 		pin_slot(info, slot, write);
+		if (unlikely(READ_ONCE(info->stopping))) {
+			daxfs_cache_put(info, slot, write);
+			return -EIO;
+		}
 		if (likely(slot_has_page(s, tag))) {
 			if (!(daxfs_load64(&s->state) & DAXFS_SLOT_ACCESSED))
 				daxfs_change64(&s->state, 0,
@@ -516,4 +520,28 @@ void daxfs_cache_recover(struct daxfs_info *info, u64 id)
 
 	for (i = 0; i < info->set_count; i++)
 		daxfs_cas64(&info->sets[i].lock, id, 0);
+}
+
+/* Is this mount about to write to a page, or to the state of a slot? */
+bool daxfs_cache_busy(struct daxfs_info *info)
+{
+	u64 owner = DAXFS_SLOT_OWNER(info->idx);
+	u64 slot;
+	u32 i;
+
+	for (slot = 0; slot < daxfs_slot_count(info); slot++) {
+		u64 state = daxfs_load64(&daxfs_cache_slot(info, slot)->state);
+
+		if ((state & DAXFS_SLOT_OWNER_MASK) == owner ||
+		    DAXFS_PIN_WRITERS(daxfs_load32(slot_pins(info, slot) +
+						   info->idx)))
+			return true;
+		if (!(slot % 1024))
+			cond_resched();
+	}
+
+	for (i = 0; i < info->set_count; i++)
+		if (daxfs_load64(&info->sets[i].lock) == info->id)
+			return true;
+	return false;
 }

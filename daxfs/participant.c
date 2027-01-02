@@ -4,8 +4,9 @@
  * cleaning up after the ones that died
  *
  * A participant is dead once the administrator says so, or the recover mount
- * option. A stopped heartbeat is not enough, as the kernel may only be slow,
- * and would go on to write to what it thinks it has locked.
+ * option, or itself when its kernel shuts down. A stopped heartbeat is not
+ * enough, as the kernel may only be slow, and would go on to write to what it
+ * thinks it has locked.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
@@ -19,6 +20,7 @@
 #define EPOCH_INTERVAL		HZ
 #define BEAT_TIMEOUT		(30 * HZ)
 #define KTHREAD_LOCK_TIMEOUT	(10 * HZ)
+#define SHUTDOWN_TIMEOUT	(2 * HZ)
 
 static void recover_dead(struct daxfs_info *info, u64 id);
 
@@ -72,6 +74,8 @@ int daxfs_lock(struct daxfs_info *info, __le64 *lock)
 		return -EIO;
 
 	while ((owner = daxfs_cas64(lock, 0, info->id))) {
+		if (READ_ONCE(info->stopping))
+			return -EIO;
 		if (id_dead(info, owner)) {
 			recover_dead(info, owner);
 			continue;
@@ -86,6 +90,11 @@ int daxfs_lock(struct daxfs_info *info, __le64 *lock)
 		    time_after(jiffies, timeout))
 			return -ETIMEDOUT;
 		usleep_range(20, 100);
+	}
+	/* Either this sees that, or daxfs_shutdown() sees the lock */
+	if (unlikely(READ_ONCE(info->stopping))) {
+		daxfs_publish64(lock, 0);
+		return -EIO;
 	}
 	return 0;
 }
@@ -220,7 +229,7 @@ static void recover_dead(struct daxfs_info *info, u64 id)
 		usleep_range(100, 500);
 	}
 
-	if (id_dead(info, id))
+	if (!READ_ONCE(info->stopping) && id_dead(info, id))
 		recover_participant(info, id);
 	daxfs_unlock(info, lock);
 }
@@ -386,4 +395,54 @@ void daxfs_leave(struct daxfs_info *info)
 	cancel_delayed_work_sync(&info->housekeeping);
 	cancel_delayed_work_sync(&info->epoch_work);
 	daxfs_cas64(&info->super->participants[info->idx].id, info->id, 0);
+}
+
+/* Is there still something that others could not take over at any time? */
+static bool shutdown_busy(struct daxfs_info *info)
+{
+	struct daxfs_tree_iter iter = {};
+	struct daxfs_inode_entry *entry;
+	bool busy;
+	int idx;
+
+	if (daxfs_load64(&info->super->recover_lock) == info->id ||
+	    daxfs_cache_busy(info))
+		return true;
+
+	idx = srcu_read_lock(&info->srcu);
+	do {
+		entry = daxfs_tree_next_inode(info, &iter);
+		busy = entry && daxfs_load64(&entry->lock) == info->id;
+	} while (entry && !busy);
+	srcu_read_unlock(&info->srcu, idx);
+	return busy;
+}
+
+/*
+ * The kernel shuts down with the region mounted, as it is with a root
+ * filesystem. Programs may still run, so first keep them from changing
+ * anything, and then have the others clean up as if this kernel had crashed.
+ */
+void daxfs_shutdown(struct daxfs_info *info)
+{
+	unsigned long timeout = jiffies + SHUTDOWN_TIMEOUT;
+
+	cancel_delayed_work_sync(&info->housekeeping);
+	cancel_delayed_work_sync(&info->epoch_work);
+
+	WRITE_ONCE(info->stopping, true);
+	smp_mb();
+	daxfs_unmap_all(info->sb);
+
+	while (shutdown_busy(info)) {
+		if (time_after(jiffies, timeout)) {
+			pr_warn("daxfs: still in use, participant %u has to be declared dead\n",
+				info->idx);
+			return;
+		}
+		usleep_range(500, 1000);
+	}
+	daxfs_cas64(&info->super->participants[info->idx].id, info->id,
+		    info->id | DAXFS_ID_DEAD);
+	pr_info("daxfs: participant %u has left for the shutdown\n", info->idx);
 }

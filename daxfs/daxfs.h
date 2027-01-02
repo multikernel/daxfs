@@ -62,6 +62,7 @@ struct daxfs_info {
 	u32 participant_count;
 	u64 id;				/* This mount as a participant */
 	u32 idx;
+	bool stopping;			/* This kernel shuts down */
 
 	struct daxfs_host *host;	/* Set while this mount does the disk I/O */
 	wait_queue_head_t fill_wait;
@@ -190,6 +191,7 @@ static inline bool daxfs_entry_has_flag(const struct daxfs_inode_entry *entry,
 /* participant.c: locks, and cleaning up after dead participants */
 int daxfs_join(struct daxfs_info *info, bool recover);
 void daxfs_leave(struct daxfs_info *info);
+void daxfs_shutdown(struct daxfs_info *info);
 bool daxfs_fenced(struct daxfs_info *info);
 bool daxfs_names_unseen(struct daxfs_info *info);
 int daxfs_lock(struct daxfs_info *info, __le64 *lock);
@@ -215,6 +217,7 @@ bool daxfs_cache_drop(struct daxfs_info *info, u64 slot, u64 tag);
 void daxfs_cache_recover(struct daxfs_info *info, u64 id);
 struct daxfs_slot *daxfs_cache_slot(struct daxfs_info *info, u64 slot);
 bool daxfs_cache_has_writers(struct daxfs_info *info, u64 slot);
+bool daxfs_cache_busy(struct daxfs_info *info);
 
 static inline u64 daxfs_slot_count(struct daxfs_info *info)
 {
@@ -248,6 +251,7 @@ void daxfs_free_inode(struct inode *inode);
 void daxfs_evict_inode(struct inode *inode);
 int daxfs_drop_inode(struct inode *inode);
 void daxfs_prune_unlinked(struct super_block *sb);
+void daxfs_unmap_all(struct super_block *sb);
 int __init daxfs_inode_cache_init(void);
 void daxfs_inode_cache_destroy(void);
 
@@ -261,6 +265,7 @@ int daxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 int daxfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 bool daxfs_unmap_slot(struct daxfs_info *info, u64 slot);
 void daxfs_drop_map_pins(struct inode *inode);
+void daxfs_unmap_inode(struct inode *inode);
 
 /* dir.c */
 extern const struct inode_operations daxfs_dir_inode_ops;
