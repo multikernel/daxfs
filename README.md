@@ -96,10 +96,10 @@ Files without a name of their own are kept in `.daxfs` in the host directory: ne
 A region has a fixed layout, defined in `include/daxfs_format.h`:
 
 ```
-[superblock][hash table][pool: inodes and names][page cache]
+[superblock][hash table of names][inodes][names][symlink targets][page cache]
 ```
 
-**Tree.** A hash table leads to inodes and names. Lookups take no locks. A name is a single word that holds the inode it points to, so it changes in one step. Operations that change something lock the inodes involved, always in the same order.
+**Tree.** Inodes and names are two arrays, and a hash table leads to the names. Lookups take no locks. A name is a single word that holds the inode it points to, so it changes in one step. Operations that change something lock the inodes involved, always in the same order.
 
 **Page cache.** Each page belongs in one of 16 slots, so there can never be two copies. A kernel counts the slots that it uses, and a slot is only given to another page when no kernel uses it.
 

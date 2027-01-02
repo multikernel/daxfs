@@ -56,19 +56,19 @@ static bool on_host(struct daxfs_inode_entry *entry)
 
 static int collect_files(struct daxfs_info *info, struct host_files *all)
 {
-	struct daxfs_tree_iter iter = {};
+	u64 ino = 0;
 	struct daxfs_inode_entry *entry;
 	size_t count = 0;
 
-	while ((entry = daxfs_tree_next_inode(info, &iter)))
+	while ((entry = daxfs_tree_next_inode(info, &ino)))
 		count += on_host(entry);
 	all->files = kvcalloc(count + 1, sizeof(*all->files), GFP_KERNEL);
 	if (!all->files)
 		return -ENOMEM;
 
-	iter = (struct daxfs_tree_iter) {};
+	ino = 0;
 	while (all->count < count &&
-	       (entry = daxfs_tree_next_inode(info, &iter)))
+	       (entry = daxfs_tree_next_inode(info, &ino)))
 		if (on_host(entry))
 			all->files[all->count++] = (struct host_file) {
 				.ino = le64_to_cpu(entry->host_ino),
@@ -110,7 +110,7 @@ static struct host_file *parent_dir(struct daxfs_info *info,
 	struct daxfs_inode_entry *parent;
 	struct daxfs_dirent_entry *de;
 
-	de = daxfs_tree_dirent_ref(info, daxfs_load64(&dir->entry->name));
+	de = daxfs_tree_name(info, daxfs_load64(&dir->entry->name));
 	parent = de ? daxfs_tree_inode(info, le64_to_cpu(de->parent_ino)) :
 		      NULL;
 	return parent ? find_file(all, le64_to_cpu(parent->host_ino), true) :
@@ -161,29 +161,35 @@ static int check_dirs(struct daxfs_info *info, struct host_files *all)
 	return 0;
 }
 
-/* See what is at the path of each name, deleted or not */
+/* See what is at the path of each name in the tree, deleted or not */
 static void check_names(struct daxfs_info *info, struct host_files *all)
 {
-	struct daxfs_tree_iter iter = {};
+	u64 nr = 0;
 	struct daxfs_inode_entry *parent;
 	struct daxfs_dirent_entry *de;
 
-	while ((de = daxfs_tree_next_dirent(info, &iter))) {
-		u64 ref = daxfs_pool_ref(info, de), ino = 0;
+	while ((de = daxfs_tree_next_name(info, &nr))) {
+		u32 len = le32_to_cpu(de->name_len);
+		u64 ino = 0;
 		struct host_file *file;
 		char *path;
 		bool dir;
 
+		/* One that is not may have the path of another that is */
+		if (daxfs_tree_lookup(info, le64_to_cpu(de->parent_ino),
+				      de->name, len) != de)
+			continue;
 		parent = daxfs_tree_inode(info, le64_to_cpu(de->parent_ino));
-		path = parent ? host_path(info, parent, ref, info->host->path) :
+		path = parent ? host_path(info, parent, nr, info->host->path) :
 				ERR_PTR(-EIO);
 		if (!IS_ERR(path))
 			ino = host_ino_at(info->host, path, &dir);
 		file = ino ? find_file(all, ino, dir) : NULL;
 		daxfs_publish64(&de->host,
 				file ? le64_to_cpu(file->entry->ino) : 0);
-		if (file && (!file->found || file->entry->name == ref))
-			file->found = ref;
+		if (file && (!file->found ||
+			     daxfs_load64(&file->entry->name) == nr))
+			file->found = nr;
 		cond_resched();
 	}
 }

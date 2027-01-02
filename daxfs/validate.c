@@ -3,7 +3,7 @@
  * daxfs superblock validation
  *
  * Every pointer into the region is built from the layout in the superblock.
- * References in the tree are checked when they are used, see tree.c.
+ * Numbers of inodes and names are checked when they are used, see tree.c.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
@@ -59,15 +59,16 @@ int daxfs_validate_super(struct daxfs_info *info)
 
 	info->participant_count = le32_to_cpu(super->participant_count);
 	info->set_count = le32_to_cpu(super->set_count);
-	info->pool_size = le64_to_cpu(super->pool_size);
+	info->max_inodes = le32_to_cpu(super->max_inodes);
+	info->max_names = le32_to_cpu(super->max_names);
+	info->link_size = le64_to_cpu(super->link_size);
 	buckets = le32_to_cpu(super->bucket_count);
 
 	if (!info->participant_count ||
 	    info->participant_count > DAXFS_MAX_PARTICIPANTS ||
-	    !is_power_of_2(buckets) ||
-	    info->pool_size > DAXFS_FREE_REF_MASK) {
-		pr_err("daxfs: bad superblock: %u participants, %u buckets, pool of 0x%llx bytes\n",
-		       info->participant_count, buckets, info->pool_size);
+	    !is_power_of_2(buckets)) {
+		pr_err("daxfs: bad superblock: %u participants, %u buckets\n",
+		       info->participant_count, buckets);
 		return -EINVAL;
 	}
 	info->bucket_mask = buckets - 1;
@@ -78,9 +79,19 @@ int daxfs_validate_super(struct daxfs_info *info)
 				   &end);
 	if (!info->buckets)
 		return -EINVAL;
-	info->pool = next_array(info, "pool", super->pool_offset,
-				info->pool_size, 8, &end);
-	if (!info->pool)
+	info->inodes = next_array(info, "inodes", super->inode_offset,
+				  (u64)info->max_inodes * sizeof(*info->inodes),
+				  8, &end);
+	if (!info->inodes)
+		return -EINVAL;
+	info->names = next_array(info, "names", super->name_offset,
+				 (u64)info->max_names * sizeof(*info->names), 8,
+				 &end);
+	if (!info->names)
+		return -EINVAL;
+	info->links = next_array(info, "symlink targets", super->link_offset,
+				 info->link_size, 8, &end);
+	if (!info->links)
 		return -EINVAL;
 	info->sets = next_array(info, "cache sets", super->set_offset,
 				(u64)info->set_count * sizeof(*info->sets), 8,

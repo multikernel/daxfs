@@ -228,15 +228,12 @@ static void print_cache(void)
 
 static int cmd_status(void)
 {
-	uint64_t pool_size = le64toh(super->pool_size);
-	uint64_t pool_used = load64(&super->pool_alloc);
-
 	printf("Region:\n");
 	printf("  Format:          v%u\n", le32toh(super->version));
 	printf("  Page size:       %u\n", le32toh(super->block_size));
 	printf("  Size:            %.2f MB\n", MB(le64toh(super->total_size)));
-	printf("  Names, inodes:   %.2f MB of %.2f MB used\n", MB(pool_used),
-	       MB(pool_size));
+	printf("  Symlink targets: %.2f MB of %.2f MB used\n",
+	       MB(load64(&super->link_alloc)), MB(le64toh(super->link_size)));
 	printf("  Flushes:         %llu asked for, %llu done, last error in %llu\n",
 	       (unsigned long long)load64(&super->sync_req),
 	       (unsigned long long)load64(&super->sync_done),
@@ -250,74 +247,55 @@ static int cmd_status(void)
 	return 0;
 }
 
-static void *pool_ptr(uint64_t ref, size_t size)
-{
-	char *pool = array(super->pool_offset, le64toh(super->pool_size));
-	uint64_t off = DAXFS_REF_OFF(ref);
-
-	if (!(ref & 1) || off > le64toh(super->pool_size) ||
-	    size > le64toh(super->pool_size) - off)
-		return NULL;
-	return pool + off;
-}
-
 static int cmd_tree(void)
 {
-	uint32_t bucket_count = le32toh(super->bucket_count), i;
+	uint32_t bucket_count = le32toh(super->bucket_count);
+	uint32_t max_inodes = le32toh(super->max_inodes);
+	uint32_t max_names = le32toh(super->max_names), i;
 	struct daxfs_bucket *buckets = array(super->bucket_offset,
 				(uint64_t)bucket_count * sizeof(*buckets));
+	struct daxfs_inode_entry *inodes = array(super->inode_offset,
+				(uint64_t)max_inodes * sizeof(*inodes));
+	struct daxfs_dirent_entry *dirents = array(super->name_offset,
+				(uint64_t)max_names * sizeof(*dirents));
 	uint64_t used = 0, files = 0, dirs = 0, links = 0, deleted = 0;
 	uint64_t changed = 0, locked = 0, names = 0, old_names = 0;
 	uint64_t staged = 0;
-	/* More than there can be, in case a chain is a circle */
-	uint64_t limit = le64toh(super->pool_size) / sizeof(struct daxfs_node);
 
-	for (i = 0; i < bucket_count; i++) {
-		uint64_t ref = load64(&buckets[i].head);
-		struct daxfs_node *node;
+	for (i = 0; i < bucket_count; i++)
+		used += !!load64(&buckets[i].head);
 
-		used += !!ref;
-		for (; ref && limit--; ref = load64(&node->next)) {
-			struct daxfs_inode_entry *entry;
-			struct daxfs_dirent_entry *de;
+	for (i = 0; i < max_names; i++) {
+		if (load64(&dirents[i].child))
+			names++;
+		else if (dirents[i].name_len)
+			old_names++;
+	}
 
-			node = pool_ptr(ref, sizeof(*node));
-			if (!node)
-				break;
-			if (node->type == htole32(DAXFS_KEY_DIRENT)) {
-				de = pool_ptr(ref, sizeof(*de));
-				if (!de)
-					break;
-				if (load64(&de->child))
-					names++;
-				else
-					old_names++;
-				continue;
-			}
+	for (i = 0; i < max_inodes; i++) {
+		struct daxfs_inode_entry *entry = &inodes[i];
 
-			entry = pool_ptr(ref, sizeof(*entry));
-			if (!entry)
-				break;
-			if (!le32toh(entry->nlink))
-				deleted++;
-			else if (S_ISDIR(le32toh(entry->mode)))
-				dirs++;
-			else if (S_ISLNK(le32toh(entry->mode)))
-				links++;
-			else
-				files++;
-			changed += entry->change != entry->clean;
-			staged += le64toh(entry->host_name) == DAXFS_HOST_STAGED;
-			if (entry->lock) {
-				printf("Inode %llu is locked by 0x%llx\n",
-				       (unsigned long long)le64toh(entry->ino),
-				       (unsigned long long)le64toh(entry->lock));
-				locked++;
-			}
+		if (!load64(&entry->ino))
+			continue;
+		if (!le32toh(entry->nlink))
+			deleted++;
+		else if (S_ISDIR(le32toh(entry->mode)))
+			dirs++;
+		else if (S_ISLNK(le32toh(entry->mode)))
+			links++;
+		else
+			files++;
+		changed += entry->change != entry->clean;
+		staged += le64toh(entry->host_name) == DAXFS_HOST_STAGED;
+		if (entry->lock) {
+			printf("Inode %llu is locked by 0x%llx\n",
+			       (unsigned long long)le64toh(entry->ino),
+			       (unsigned long long)le64toh(entry->lock));
+			locked++;
 		}
 	}
 
-	printf("Inodes:\n");
+	printf("Inodes (room for %u):\n", max_inodes);
 	printf("  Files:           %llu\n", (unsigned long long)files);
 	printf("  Directories:     %llu\n", (unsigned long long)dirs);
 	printf("  Symlinks:        %llu\n", (unsigned long long)links);
@@ -326,7 +304,7 @@ static int cmd_tree(void)
 	printf("  In %s:       %llu\n", DAXFS_STAGE_DIR,
 	       (unsigned long long)staged);
 	printf("  Locked:          %llu\n", (unsigned long long)locked);
-	printf("\nNames:\n");
+	printf("\nNames (room for %u):\n", max_names);
 	printf("  In use:          %llu\n", (unsigned long long)names);
 	printf("  Deleted:         %llu\n", (unsigned long long)old_names);
 	printf("\nHash table:\n");

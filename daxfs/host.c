@@ -64,7 +64,7 @@ char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 					le64_to_cpu(entry->ino),
 					le32_to_cpu(entry->gen));
 		} else {
-			de = daxfs_tree_dirent_ref(info, where);
+			de = daxfs_tree_name(info, where);
 			if (!de)
 				return ERR_PTR(-EIO);
 			name = de->name;
@@ -173,8 +173,8 @@ static void note_dir(struct daxfs_info *info, u64 where)
 	struct daxfs_dirent_entry *de = NULL;
 	unsigned long ino = 0;		/* The stage directory */
 
-	if (where & 1)
-		de = daxfs_tree_dirent_ref(info, where);
+	if (daxfs_host_is_name(where))
+		de = daxfs_tree_name(info, where);
 	if (de)
 		ino = le64_to_cpu(de->parent_ino);
 	xa_store(&info->host->dirs, ino, xa_mk_value(1), GFP_KERNEL);
@@ -210,12 +210,12 @@ static u64 other_host_name(struct daxfs_info *info,
 			   struct daxfs_inode_entry *entry,
 			   struct daxfs_dirent_entry *not)
 {
-	struct daxfs_tree_iter iter = {};
+	u64 nr = 0;
 	struct daxfs_dirent_entry *de;
 
-	while ((de = daxfs_tree_next_dirent(info, &iter)))
+	while ((de = daxfs_tree_next_name(info, &nr)))
 		if (de != not && de->host == entry->ino)
-			return daxfs_pool_ref(info, de);
+			return daxfs_name_nr(info, de);
 	return DAXFS_HOST_NONE;
 }
 
@@ -262,7 +262,7 @@ static int keep_elsewhere(struct daxfs_info *info,
 			  struct daxfs_inode_entry *entry,
 			  struct daxfs_dirent_entry *here)
 {
-	u64 ref = daxfs_pool_ref(info, here), other;
+	u64 ref = daxfs_name_nr(info, here), other;
 	bool dir = S_ISDIR(le32_to_cpu(entry->mode));
 	int ret;
 
@@ -295,7 +295,7 @@ static int keep_elsewhere(struct daxfs_info *info,
 static int vacate(struct daxfs_info *info, struct daxfs_dirent_entry *de)
 {
 	struct daxfs_host *host = info->host;
-	u64 here = daxfs_pool_ref(info, de);
+	u64 here = daxfs_name_nr(info, de);
 	struct daxfs_inode_entry *entry;
 	char *path;
 	int ret;
@@ -325,7 +325,7 @@ static int vacate(struct daxfs_info *info, struct daxfs_dirent_entry *de)
 static int make_dir(struct daxfs_info *info, struct daxfs_inode_entry *entry)
 {
 	u64 name = daxfs_load64(&entry->name);
-	struct daxfs_dirent_entry *de = daxfs_tree_dirent_ref(info, name);
+	struct daxfs_dirent_entry *de = daxfs_tree_name(info, name);
 	char *path;
 	u64 ino;
 	int ret;
@@ -364,8 +364,7 @@ static int ensure_dir(struct daxfs_info *info, struct daxfs_inode_entry *dir)
 		for (depth = 0; depth < PATH_MAX; depth++) {
 			struct daxfs_dirent_entry *de;
 
-			de = daxfs_tree_dirent_ref(info,
-						daxfs_load64(&entry->name));
+			de = daxfs_tree_name(info, daxfs_load64(&entry->name));
 			parent = de ? daxfs_tree_inode(info,
 					le64_to_cpu(de->parent_ino)) : NULL;
 			if (!parent)
@@ -613,7 +612,7 @@ static int move_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 {
 	struct daxfs_host *host = info->host;
 	u64 from = daxfs_load64(&entry->host_name);
-	u64 ref = daxfs_pool_ref(info, to);
+	u64 ref = daxfs_name_nr(info, to);
 	char *from_path = host_path(info, entry, from, host->path);
 	char *to_path = host_path(info, entry, ref, host->path2);
 	struct daxfs_dirent_entry *old;
@@ -631,7 +630,7 @@ static int move_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	if (over && daxfs_load64(&over->host_name) == ref)
 		daxfs_publish64(&over->host_name, DAXFS_HOST_NONE);
 	daxfs_publish64(&to->host, le64_to_cpu(entry->ino));
-	old = from & 1 ? daxfs_tree_dirent_ref(info, from) : NULL;
+	old = daxfs_host_is_name(from) ? daxfs_tree_name(info, from) : NULL;
 	if (old && old->host == entry->ino)
 		daxfs_publish64(&old->host, 0);
 	daxfs_publish64(&entry->host_name, ref);
@@ -668,7 +667,7 @@ static int place_file(struct daxfs_info *info, struct flush *f,
 	    daxfs_load64(&entry->host_name) == to ||
 	    daxfs_entry_has_flag(entry, DAXFS_INODE_HARDLINK))
 		return 0;
-	de = daxfs_tree_dirent_ref(info, to);
+	de = daxfs_tree_name(info, to);
 	if (!de)
 		return -EIO;
 	/* The name may belong to another file by now */
@@ -733,12 +732,12 @@ static int cmp_pages(const void *a, const void *b)
 
 static int collect_dirty(struct daxfs_info *info, struct flush *f)
 {
-	struct daxfs_tree_iter iter = {};
+	u64 ino = 0;
 	struct daxfs_inode_entry *entry;
 	u64 slot, change;
 	int ret;
 
-	while ((entry = daxfs_tree_next_inode(info, &iter))) {
+	while ((entry = daxfs_tree_next_inode(info, &ino))) {
 		change = daxfs_observe64(&entry->change);
 		if (change == daxfs_load64(&entry->clean))
 			continue;
@@ -840,7 +839,7 @@ static struct dirty_inode *in_the_way(struct daxfs_info *info, struct flush *f,
 	struct daxfs_dirent_entry *de;
 	struct daxfs_inode_entry *over;
 
-	de = dirty->name ? daxfs_tree_dirent_ref(info, dirty->name) : NULL;
+	de = dirty->name ? daxfs_tree_name(info, dirty->name) : NULL;
 	over = de && de->host ?
 	       daxfs_tree_inode(info, le64_to_cpu(de->host)) : NULL;
 	return over ? find_dirty(f, over) : NULL;
@@ -883,12 +882,12 @@ static void place_files(struct daxfs_info *info, struct flush *f)
 static void flush_deleted(struct daxfs_info *info, struct flush *f)
 {
 	struct daxfs_host *host = info->host;
-	struct daxfs_tree_iter iter = {};
+	u64 nr = 0, ino;
 	struct daxfs_inode_entry *entry;
 	struct daxfs_dirent_entry *de;
 	bool again;
 
-	while ((de = daxfs_tree_next_dirent(info, &iter))) {
+	while ((de = daxfs_tree_next_name(info, &nr))) {
 		u64 child = daxfs_load64(&de->child);
 
 		if (!de->host || DAXFS_CHILD_INO(child) == le64_to_cpu(de->host))
@@ -901,7 +900,7 @@ static void flush_deleted(struct daxfs_info *info, struct flush *f)
 		    !daxfs_entry_has_flag(entry, DAXFS_INODE_HARDLINK))
 			continue;
 		/* Stays until the file that has the name now replaces it */
-		if (child && (daxfs_load64(&entry->host_name) & 1))
+		if (child && daxfs_host_is_name(daxfs_load64(&entry->host_name)))
 			continue;
 		note_error(info, f, entry, vacate(info, de));
 	}
@@ -909,8 +908,8 @@ static void flush_deleted(struct daxfs_info *info, struct flush *f)
 	/* A directory can only go after what was in it */
 	do {
 		again = false;
-		iter = (struct daxfs_tree_iter) {};
-		while ((entry = daxfs_tree_next_inode(info, &iter))) {
+		ino = 0;
+		while ((entry = daxfs_tree_next_inode(info, &ino))) {
 			bool dir = S_ISDIR(le32_to_cpu(entry->mode));
 			char *path;
 			int ret;
@@ -1005,59 +1004,45 @@ static bool reclaimable(struct daxfs_inode_entry *entry)
 /* Free the inodes that are neither on the host nor in use, for new files */
 static void reclaim_inodes(struct daxfs_info *info)
 {
-	struct daxfs_tree_iter iter = {};
-	struct dirty_inode *gone = NULL, *found, key;
 	struct daxfs_inode_entry *entry;
-	size_t count = 0, cap = 0, i;
-	u64 slot;
+	unsigned long *gone = NULL;	/* One bit for each inode */
+	u64 ino = 0, slot;
 
-	while ((entry = daxfs_tree_next_inode(info, &iter))) {
+	while ((entry = daxfs_tree_next_inode(info, &ino))) {
 		/* The host can use the number for another file now */
 		if (!daxfs_load32(&entry->nlink) &&
 		    !daxfs_load64(&entry->host_name))
 			entry->host_ino = 0;
 		if (!reclaimable(entry))
 			continue;
-		if (grow((void **)&gone, &cap, count, sizeof(*gone)))
-			break;
-		gone[count++] = (struct dirty_inode) { .entry = entry };
+		if (!gone)
+			gone = kvcalloc(BITS_TO_LONGS((u64)info->max_inodes + 1),
+					sizeof(*gone), GFP_KERNEL);
+		if (!gone)
+			return;
+		__set_bit(ino, gone);
 	}
-	if (!count)
-		goto out;
-	sort(gone, count, sizeof(*gone), cmp_inodes, NULL);
+	if (!gone)
+		return;
 
 	for (slot = 0; slot < daxfs_slot_count(info); slot++) {
 		struct daxfs_slot *s = daxfs_cache_slot(info, slot);
 		u64 tag = daxfs_load64(&s->tag);
-		size_t lo = 0, hi = count;
 
 		if (!(slot % 1024))
 			cond_resched();
-		if (DAXFS_SLOT_STATE(daxfs_load64(&s->state)) ==
-		    DAXFS_SLOT_FREE)
-			continue;
-		found = NULL;
-		while (lo < hi) {
-			size_t mid = lo + (hi - lo) / 2;
-
-			key = gone[mid];
-			if (le64_to_cpu(key.entry->ino) == DAXFS_TAG_INO(tag)) {
-				found = &gone[mid];
-				break;
-			}
-			if (le64_to_cpu(key.entry->ino) < DAXFS_TAG_INO(tag))
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-		if (found && !daxfs_cache_drop(info, slot, tag))
-			found->err = -EBUSY;
+		ino = DAXFS_TAG_INO(tag);
+		if (DAXFS_SLOT_STATE(daxfs_load64(&s->state)) !=
+			    DAXFS_SLOT_FREE &&
+		    ino <= info->max_inodes && test_bit(ino, gone) &&
+		    !daxfs_cache_drop(info, slot, tag))
+			__clear_bit(ino, gone);
 	}
 
-	for (i = 0; i < count; i++)
-		if (!gone[i].err && reclaimable(gone[i].entry))
-			daxfs_tree_free_inode(info, gone[i].entry);
-out:
+	ino = 0;
+	while ((entry = daxfs_tree_next_inode(info, &ino)))
+		if (test_bit(ino, gone) && reclaimable(entry))
+			daxfs_tree_free_inode(info, entry);
 	kvfree(gone);
 }
 
@@ -1183,7 +1168,7 @@ bool daxfs_wait_reclaim(struct daxfs_info *info, const __le64 *stack,
 	while (time_before(jiffies, deadline)) {
 		if (daxfs_sync(info))
 			return false;
-		if (daxfs_load64(stack) & DAXFS_FREE_REF_MASK)
+		if (daxfs_load64(stack) & DAXFS_FREE_MASK)
 			return true;
 		if (!daxfs_load64(&info->super->retired))
 			break;
