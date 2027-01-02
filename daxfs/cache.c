@@ -11,6 +11,7 @@
 
 #include <linux/fs.h>
 #include <linux/delay.h>
+#include <linux/math64.h>
 #include <linux/sched/signal.h>
 #include "daxfs.h"
 
@@ -22,9 +23,22 @@ struct daxfs_slot *daxfs_cache_slot(struct daxfs_info *info, u64 slot)
 	return &info->sets[slot / DAXFS_SET_SLOTS].slots[slot % DAXFS_SET_SLOTS];
 }
 
-static u64 tag_set(struct daxfs_info *info, u64 tag)
+/*
+ * Pages of a file go to consecutive sets, which fills them evenly. Many files
+ * have few pages and consecutive inode numbers. Multiplying by 2^32 divided by
+ * the golden ratio keeps those apart, more evenly than a hash would.
+ */
+static u32 tag_set(struct daxfs_info *info, u64 tag)
 {
-	return ((daxfs_hash(tag) >> 32) * info->set_count) >> 32;
+	u32 start = (u32)DAXFS_TAG_INO(tag) * 0x9e3779b1U;
+	u64 set = mul_u32_u32(start, info->set_count) >> 32;
+	u32 rem;
+
+	set += DAXFS_TAG_PGOFF(tag);
+	if (set < info->set_count)
+		return set;
+	div_u64_rem(set, info->set_count, &rem);
+	return rem;
 }
 
 static __le32 *slot_pins(struct daxfs_info *info, u64 slot)
@@ -85,7 +99,7 @@ static void slot_set_state(struct daxfs_slot *s, u64 state)
 /* Returns the slot that has @tag in any state but free, or -1 */
 static s64 find_slot(struct daxfs_info *info, u64 tag)
 {
-	u64 first = tag_set(info, tag) * DAXFS_SET_SLOTS;
+	u64 first = (u64)tag_set(info, tag) * DAXFS_SET_SLOTS;
 	u64 slot;
 
 	for (slot = first; slot < first + DAXFS_SET_SLOTS; slot++) {
@@ -261,7 +275,7 @@ static void read_ahead(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 /* Every slot for @tag is in use, so get one free */
 static int make_room(struct daxfs_info *info, u64 tag, int *tries)
 {
-	u64 first = tag_set(info, tag) * DAXFS_SET_SLOTS;
+	u64 first = (u64)tag_set(info, tag) * DAXFS_SET_SLOTS;
 	bool dropped = false, dirty = false;
 	u64 slot;
 

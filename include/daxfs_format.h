@@ -16,7 +16,7 @@
 #define DAXFS_IOC_DECLARE_DEAD	_IOW('D', 2, __u64)
 
 #define DAXFS_SUPER_MAGIC	0x64617835	/* "dax5" */
-#define DAXFS_VERSION		12
+#define DAXFS_VERSION		13
 #define DAXFS_NAME_MAX		255
 #define DAXFS_ROOT_INO		1
 #define DAXFS_STAGE_DIR		".daxfs"
@@ -241,7 +241,7 @@ _Static_assert(__builtin_offsetof(struct daxfs_dirent_entry, next) ==
  * Page cache
  * ============================================================================
  *
- * A page can only be in the slots of one set, which its tag selects. Whoever
+ * A page can only be in the slots of one set, see tag_set() in cache.c. Whoever
  * puts a page in a slot holds the lock of the set, so there is never a second
  * copy.
  */
