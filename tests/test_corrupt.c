@@ -19,15 +19,13 @@
 #define PARTICIPANTS	2
 #define BUCKETS		16
 
-#define ROOT_REF	DAXFS_REF_MAKE(0)
-#define DIRENT_REF	DAXFS_REF_MAKE(2 * sizeof(struct daxfs_inode_entry))
-
 /* All but the cache data, which follows */
 struct region {
 	struct daxfs_super super;
 	struct daxfs_bucket buckets[BUCKETS];
 	struct daxfs_inode_entry inodes[2];
-	struct daxfs_dirent_entry dirent;
+	struct daxfs_dirent_entry dirent;	/* Number 1 */
+	char links[64];
 	struct daxfs_set set __attribute__((aligned(64)));
 	__le32 pins[DAXFS_SET_SLOTS][PARTICIPANTS];
 	__le64 fill;
@@ -35,15 +33,6 @@ struct region {
 
 static size_t page, data_offset, total_size;
 static const char *heap, *mnt;
-
-static void insert(struct region *r, uint64_t key, uint64_t ref)
-{
-	struct daxfs_bucket *b = &r->buckets[(uint32_t)daxfs_hash(key) % BUCKETS];
-	struct daxfs_node *node = (void *)((char *)r->inodes + DAXFS_REF_OFF(ref));
-
-	node->next = b->head;
-	b->head = htole64(ref);
-}
 
 /* A root directory with one empty file */
 static void fill_region(struct region *r)
@@ -56,37 +45,36 @@ static void fill_region(struct region *r)
 	r->super.participant_count = htole32(PARTICIPANTS);
 	r->super.total_size = htole64(total_size);
 	r->super.bucket_offset = htole64(offsetof(struct region, buckets));
-	r->super.pool_offset = htole64(offsetof(struct region, inodes));
-	r->super.pool_size = htole64(offsetof(struct region, set) -
-				     offsetof(struct region, inodes));
+	r->super.inode_offset = htole64(offsetof(struct region, inodes));
+	r->super.name_offset = htole64(offsetof(struct region, dirent));
+	r->super.link_offset = htole64(offsetof(struct region, links));
+	r->super.link_size = htole64(sizeof(r->links));
 	r->super.set_offset = htole64(offsetof(struct region, set));
 	r->super.pin_offset = htole64(offsetof(struct region, pins));
 	r->super.fill_offset = htole64(offsetof(struct region, fill));
 	r->super.data_offset = htole64(data_offset);
 	r->super.bucket_count = htole32(BUCKETS);
 	r->super.set_count = htole32(1);
-	r->super.pool_alloc = r->super.pool_size;
 	r->super.max_inodes = htole32(2);
+	r->super.max_names = htole32(1);
 	r->super.next_ino = htole64(3);
+	r->super.next_name = htole64(2);
 
 	for (i = 0; i < 2; i++) {
-		r->inodes[i].type = htole32(DAXFS_KEY_INODE);
 		r->inodes[i].mode = htole32(i ? S_IFREG | 0644 :
 						S_IFDIR | 0755);
 		r->inodes[i].nlink = htole32(1);
 		r->inodes[i].ino = htole64(i + 1);
-		insert(r, DAXFS_KEY_MAKE(DAXFS_KEY_INODE, i + 1),
-		       DAXFS_REF_MAKE(i * sizeof(r->inodes[0])));
 	}
-	r->inodes[0].children = htole64(DIRENT_REF);
-	r->inodes[1].name = htole64(DIRENT_REF);
+	r->inodes[0].children = htole64(1);
+	r->inodes[1].name = htole64(1);
 
-	r->dirent.type = htole32(DAXFS_KEY_DIRENT);
 	r->dirent.name_len = htole32(4);
 	r->dirent.parent_ino = htole64(DAXFS_ROOT_INO);
 	r->dirent.child = htole64(DAXFS_CHILD_MAKE(S_IFREG, 0, 2));
 	memcpy(r->dirent.name, "file", 4);
-	insert(r, daxfs_dirent_key(DAXFS_ROOT_INO, "file", 4), DIRENT_REF);
+	r->buckets[daxfs_name_hash(DAXFS_ROOT_INO, "file", 4) % BUCKETS].head =
+		htole64(1);
 }
 
 static void no_change(struct region *r) { (void)r; }
@@ -104,14 +92,15 @@ static void too_large(struct region *r)
 {
 	r->super.total_size = htole64(total_size * 2);
 }
-static void pool_outside(struct region *r)
+static void inodes_outside(struct region *r)
 {
-	r->super.pool_offset = htole64(1ULL << 40);
+	r->super.inode_offset = htole64(1ULL << 40);
 }
-static void pool_wraps(struct region *r) { r->super.pool_size = htole64(-8ULL); }
+static void many_names(struct region *r) { r->super.max_names = htole32(-1); }
+static void links_wrap(struct region *r) { r->super.link_size = htole64(-8ULL); }
 static void arrays_overlap(struct region *r)
 {
-	r->super.set_offset = r->super.pool_offset;
+	r->super.set_offset = r->super.inode_offset;
 }
 static void many_sets(struct region *r) { r->super.set_count = htole32(-1); }
 static void odd_data(struct region *r)
@@ -132,15 +121,12 @@ static void slash(struct region *r) { set_name(r, "../x", 4); }
 static void nul(struct region *r) { set_name(r, "a\0b", 3); }
 static void name_outside(struct region *r)
 {
-	r->inodes[0].children = htole64(DAXFS_REF_MAKE(1ULL << 40));
+	r->inodes[0].children = htole64(1ULL << 40);
 }
-static void wrong_type(struct region *r)
-{
-	r->inodes[0].children = htole64(ROOT_REF);
-}
+static void wrong_ino(struct region *r) { r->inodes[0].ino = htole64(2); }
 /* Makes lookups of other names in the bucket go in circles */
-static void chain_loop(struct region *r) { r->dirent.next = htole64(DIRENT_REF); }
-static void name_loop(struct region *r) { r->dirent.dir_next = htole64(DIRENT_REF); }
+static void chain_loop(struct region *r) { r->dirent.next = htole64(1); }
+static void name_loop(struct region *r) { r->dirent.dir_next = htole64(1); }
 
 static const struct {
 	const char *what;
@@ -154,12 +140,14 @@ static const struct {
 	{ "odd buckets",	odd_buckets,	   0, 0 },
 	{ "many buckets",	many_buckets,	   0, 0 },
 	{ "too large",		too_large,	   0, 0 },
-	{ "pool outside",	pool_outside,	   0, 0 },
-	{ "pool wraps",		pool_wraps,	   0, 0 },
+	{ "inodes outside",	inodes_outside,	   0, 0 },
+	{ "many names",		many_names,	   0, 0 },
+	{ "links wrap",		links_wrap,	   0, 0 },
 	{ "arrays overlap",	arrays_overlap,	   0, 0 },
 	{ "many sets",		many_sets,	   0, 0 },
 	{ "odd data",		odd_data,	   0, 0 },
 	{ "no root",		no_root,	   0, 0 },
+	{ "wrong ino",		wrong_ino,	   0, 0 },
 	{ "long name",		long_name,	   1, 0 },
 	{ "empty name",		empty_name,	   1, 0 },
 	{ "dot",		dot,		   1, 0 },
@@ -167,7 +155,6 @@ static const struct {
 	{ "slash",		slash,		   1, 0 },
 	{ "nul",		nul,		   1, 0 },
 	{ "name outside",	name_outside,	   1, 0 },
-	{ "wrong type",		wrong_type,	   1, 0 },
 	{ "chain loop",		chain_loop,	   1, 1 },
 	{ "name loop",		name_loop,	   1, 1 },
 };

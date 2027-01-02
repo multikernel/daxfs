@@ -51,8 +51,12 @@ struct daxfs_info {
 	struct daxfs_super *super;
 	struct daxfs_bucket *buckets;
 	u32 bucket_mask;
-	void *pool;
-	u64 pool_size;
+	struct daxfs_inode_entry *inodes;
+	u32 max_inodes;
+	struct daxfs_dirent_entry *names;
+	u32 max_names;
+	char *links;
+	u64 link_size;
 	struct daxfs_set *sets;
 	u32 set_count;
 	__le32 *pins;
@@ -135,17 +139,8 @@ int daxfs_validate_super(struct daxfs_info *info);
  * deleted, so hold info->srcu or the lock of its directory while using it. The
  * flush thread need not, as it is the one that makes them available.
  */
-struct daxfs_tree_iter {
-	u32 bucket;
-	u64 next;
-	u64 chained;
-};
-
-void *daxfs_pool_ptr(struct daxfs_info *info, u64 ref, size_t size);
-u64 daxfs_pool_ref(struct daxfs_info *info, const void *entry);
 struct daxfs_inode_entry *daxfs_tree_inode(struct daxfs_info *info, u64 ino);
-struct daxfs_dirent_entry *daxfs_tree_dirent_ref(struct daxfs_info *info,
-						 u64 ref);
+struct daxfs_dirent_entry *daxfs_tree_name(struct daxfs_info *info, u64 nr);
 struct daxfs_dirent_entry *daxfs_tree_lookup(struct daxfs_info *info, u64 dir,
 					     const char *name, u32 len);
 struct daxfs_dirent_entry *daxfs_tree_get_name(struct daxfs_info *info,
@@ -161,13 +156,25 @@ int daxfs_tree_set_link(struct daxfs_info *info,
 const char *daxfs_tree_get_link(struct daxfs_info *info,
 				struct daxfs_inode_entry *entry);
 struct daxfs_inode_entry *daxfs_tree_next_inode(struct daxfs_info *info,
-						struct daxfs_tree_iter *iter);
-struct daxfs_dirent_entry *daxfs_tree_next_dirent(struct daxfs_info *info,
-						  struct daxfs_tree_iter *iter);
+						u64 *ino);
+struct daxfs_dirent_entry *daxfs_tree_next_name(struct daxfs_info *info,
+						u64 *nr);
 bool daxfs_tree_dir_empty(struct daxfs_info *info,
 			  struct daxfs_inode_entry *dir);
 int daxfs_tree_iterate(struct daxfs_info *info, struct daxfs_inode_entry *dir,
 		       struct dir_context *ctx);
+
+static inline u64 daxfs_name_nr(struct daxfs_info *info,
+				const struct daxfs_dirent_entry *de)
+{
+	return de - info->names + 1;
+}
+
+/* Is this, which can be DAXFS_HOST_*, the number of a name? */
+static inline bool daxfs_host_is_name(u64 where)
+{
+	return where != DAXFS_HOST_NONE && where != DAXFS_HOST_STAGED;
+}
 
 static inline u64 daxfs_entry_child(const struct daxfs_inode_entry *entry)
 {

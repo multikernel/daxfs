@@ -176,7 +176,7 @@ static int try_new_inode(struct inode *dir, struct dentry *dentry, umode_t mode,
 		goto fail_locked;
 	}
 
-	daxfs_store64(&entry->name, daxfs_pool_ref(info, de));
+	daxfs_store64(&entry->name, daxfs_name_nr(info, de));
 	/*
 	 * Mark @dentry until it has the inode, so that a concurrent
 	 * daxfs_d_revalidate() does not find it stale.
@@ -378,12 +378,12 @@ static int try_rename(struct inode *old_dir, struct dentry *old_dentry,
 	daxfs_dentry_update_begin(new_dentry);
 
 	/* With next_name set, recovery can finish this from any point */
-	daxfs_publish64(&entry->next_name, daxfs_pool_ref(info, to));
+	daxfs_publish64(&entry->next_name, daxfs_name_nr(info, to));
 	smp_wmb();
 	daxfs_publish64(&to->child, child);
 	daxfs_publish64(&from->child, DAXFS_CHILD_NONE);
-	daxfs_publish64(&entry->name, daxfs_pool_ref(info, to));
-	daxfs_publish64(&entry->next_name, DAXFS_REF_NONE);
+	daxfs_publish64(&entry->name, daxfs_name_nr(info, to));
+	daxfs_publish64(&entry->next_name, 0);
 
 	if (target)
 		drop_link(info, target);

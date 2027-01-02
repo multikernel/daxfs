@@ -146,11 +146,11 @@ void daxfs_unlock_inodes(struct daxfs_info *info,
 
 static u32 count_names(struct daxfs_info *info, u64 child)
 {
-	struct daxfs_tree_iter iter = {};
+	u64 nr = 0;
 	struct daxfs_dirent_entry *de;
 	u32 count = 0;
 
-	while ((de = daxfs_tree_next_dirent(info, &iter)))
+	while ((de = daxfs_tree_next_name(info, &nr)))
 		count += daxfs_load64(&de->child) == child;
 	return count;
 }
@@ -166,16 +166,16 @@ static void recover_locked_inode(struct daxfs_info *info,
 	if (next) {
 		struct daxfs_dirent_entry *from, *to;
 
-		to = daxfs_tree_dirent_ref(info, next);
+		to = daxfs_tree_name(info, next);
 		if (to && daxfs_load64(&to->child) == child) {
-			from = daxfs_tree_dirent_ref(info,
-						daxfs_load64(&entry->name));
+			from = daxfs_tree_name(info,
+					       daxfs_load64(&entry->name));
 			if (from && from != to)
 				daxfs_cas64(&from->child, child,
 					    DAXFS_CHILD_NONE);
 			daxfs_publish64(&entry->name, next);
 		}
-		daxfs_publish64(&entry->next_name, DAXFS_REF_NONE);
+		daxfs_publish64(&entry->next_name, 0);
 	}
 
 	if (le64_to_cpu(entry->ino) != DAXFS_ROOT_INO) {
@@ -194,14 +194,14 @@ static void recover_locked_inode(struct daxfs_info *info,
 static void recover_participant(struct daxfs_info *info, u64 id)
 {
 	u64 bit = BIT_ULL(DAXFS_ID_IDX(id));
-	struct daxfs_tree_iter iter = {};
+	u64 ino = 0;
 	struct daxfs_inode_entry *entry;
 	int idx;
 
 	daxfs_cache_recover(info, id);
 	idx = srcu_read_lock(&info->srcu);
 
-	while ((entry = daxfs_tree_next_inode(info, &iter))) {
+	while ((entry = daxfs_tree_next_inode(info, &ino))) {
 		if (daxfs_load64(&entry->lock) == id)
 			recover_locked_inode(info, entry);
 		if (daxfs_load64(&entry->flock) & bit)
@@ -400,7 +400,7 @@ void daxfs_leave(struct daxfs_info *info)
 /* Is there still something that others could not take over at any time? */
 static bool shutdown_busy(struct daxfs_info *info)
 {
-	struct daxfs_tree_iter iter = {};
+	u64 ino = 0;
 	struct daxfs_inode_entry *entry;
 	bool busy;
 	int idx;
@@ -411,7 +411,7 @@ static bool shutdown_busy(struct daxfs_info *info)
 
 	idx = srcu_read_lock(&info->srcu);
 	do {
-		entry = daxfs_tree_next_inode(info, &iter);
+		entry = daxfs_tree_next_inode(info, &ino);
 		busy = entry && daxfs_load64(&entry->lock) == info->id;
 	} while (entry && !busy);
 	srcu_read_unlock(&info->srcu, idx);

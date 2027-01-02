@@ -38,6 +38,7 @@
 #define MIN_CACHE_SETS		16
 #define BYTES_PER_INODE		8192
 #define SPARE_INODES		1024
+#define NEW_LINK_BYTES		64	/* For symlinks made later, per inode */
 
 static uint32_t page_size;
 
@@ -304,12 +305,14 @@ static int scan(const char *src_dir)
 
 struct layout {
 	uint32_t participants;
-	uint32_t inodes;
+	uint32_t inodes;	/* And as many names */
 	uint32_t buckets;
 	uint32_t sets;
 	uint64_t bucket_offset;
-	uint64_t pool_offset;
-	uint64_t pool_size;
+	uint64_t inode_offset;
+	uint64_t name_offset;
+	uint64_t link_offset;
+	uint64_t link_size;
 	uint64_t set_offset;
 	uint64_t pin_offset;
 	uint64_t fill_offset;
@@ -322,7 +325,7 @@ static void place(struct layout *l, uint64_t sets)
 	uint64_t slots = sets * DAXFS_SET_SLOTS;
 
 	l->sets = sets;
-	l->set_offset = ALIGN(l->pool_offset + l->pool_size, 64);
+	l->set_offset = ALIGN(l->link_offset + l->link_size, 64);
 	l->pin_offset = l->set_offset + sets * sizeof(struct daxfs_set);
 	l->fill_offset = ALIGN(l->pin_offset + slots * l->participants *
 			       sizeof(uint32_t), 64);
@@ -355,8 +358,7 @@ static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 		return -1;
 	}
 
-	/* One for each inode and name */
-	while (buckets < room * 2)
+	while (buckets < room)
 		buckets *= 2;
 	if (buckets > 1ULL << 31) {
 		fprintf(stderr, "Error: too many inodes\n");
@@ -366,11 +368,13 @@ static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 	l->inodes = room;
 	l->buckets = buckets;
 	l->bucket_offset = sizeof(struct daxfs_super);
-	l->pool_offset = l->bucket_offset +
-			 buckets * sizeof(struct daxfs_bucket);
-	l->pool_size = room * (ALIGN(sizeof(struct daxfs_inode_entry), 8) +
-			       ALIGN(sizeof(struct daxfs_dirent_entry), 8)) +
-		       link_size;
+	l->inode_offset = l->bucket_offset +
+			  buckets * sizeof(struct daxfs_bucket);
+	l->name_offset = l->inode_offset +
+			 room * sizeof(struct daxfs_inode_entry);
+	l->link_offset = l->name_offset +
+			 room * sizeof(struct daxfs_dirent_entry);
+	l->link_size = link_size + room * NEW_LINK_BYTES;
 
 	if (!size) {
 		place(l, (cache + set_bytes - 1) / set_bytes);
@@ -382,7 +386,7 @@ static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 			(unsigned long long)size, (unsigned long long)l->total);
 		return -1;
 	}
-	sets = (size - l->pool_offset - l->pool_size) / set_bytes;
+	sets = (size - l->set_offset) / set_bytes;
 	if (sets > UINT32_MAX)
 		sets = UINT32_MAX;
 	place(l, sets);
@@ -397,30 +401,9 @@ static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
  * ============================================================================
  */
 
-static uint64_t pool_alloc(struct daxfs_super *super, size_t size)
+static void *at(struct daxfs_super *super, uint64_t offset)
 {
-	uint64_t off = le64toh(super->pool_alloc);
-
-	super->pool_alloc = htole64(off + ALIGN(size, 8));
-	return off;
-}
-
-static void *pool_ptr(struct daxfs_super *super, uint64_t ref)
-{
-	return (char *)super + le64toh(super->pool_offset) +
-	       DAXFS_REF_OFF(ref);
-}
-
-static void hash_insert(struct daxfs_super *super, uint64_t key, uint64_t ref)
-{
-	struct daxfs_bucket *buckets = (void *)((char *)super +
-					le64toh(super->bucket_offset));
-	uint32_t mask = le32toh(super->bucket_count) - 1;
-	struct daxfs_bucket *b = &buckets[(uint32_t)daxfs_hash(key) & mask];
-	struct daxfs_node *node = pool_ptr(super, ref);
-
-	node->next = b->head;
-	b->head = htole64(ref);
+	return (char *)super + offset;
 }
 
 static uint64_t encode_time(const struct timespec *ts)
@@ -428,20 +411,19 @@ static uint64_t encode_time(const struct timespec *ts)
 	return htole64((uint64_t)ts->tv_sec * 1000000000ULL + ts->tv_nsec);
 }
 
-static uint64_t write_inode(struct daxfs_super *super, uint32_t i)
+static void write_inode(struct daxfs_super *super, const struct layout *l,
+			uint32_t i)
 {
+	struct daxfs_inode_entry *entry = at(super, l->inode_offset);
 	struct inode *inode = &inodes[i];
-	uint64_t ref = DAXFS_REF_MAKE(pool_alloc(super,
-					sizeof(struct daxfs_inode_entry)));
-	struct daxfs_inode_entry *entry = pool_ptr(super, ref);
 
-	entry->type = htole32(DAXFS_KEY_INODE);
+	entry += i;
 	entry->mode = htole32(inode->st.st_mode);
 	entry->uid = htole32(inode->st.st_uid);
 	entry->gid = htole32(inode->st.st_gid);
 	entry->nlink = htole32(inode->nlink);
 	entry->flags = htole32(inode->nlink > 1 ? DAXFS_INODE_HARDLINK : 0);
-	entry->ino = htole64(i + 1);
+	entry->ino = htole64((uint64_t)i + 1);
 	entry->mtime = encode_time(&inode->st.st_mtim);
 	entry->ctime = encode_time(&inode->st.st_ctim);
 	entry->host_ino = htole64(inode->st.st_ino);
@@ -449,30 +431,37 @@ static uint64_t write_inode(struct daxfs_super *super, uint32_t i)
 		entry->size = htole64(inode->st.st_size);
 		entry->host_valid = entry->size;
 	}
+	if (i) {
+		entry->name = htole64((uint64_t)inode->first_name + 1);
+		entry->host_name = entry->name;
+	}
 	if (inode->target) {
+		uint64_t link = le64toh(super->link_alloc);
 		size_t cap = ALIGN(strlen(inode->target) + 1, 64);
-		uint64_t link = DAXFS_REF_MAKE(pool_alloc(super, cap));
 
-		strcpy(pool_ptr(super, link), inode->target);
+		strcpy(at(super, l->link_offset + link), inode->target);
 		entry->link = htole64(link);
 		entry->link_cap = htole64(cap);
+		super->link_alloc = htole64(link + cap);
 	}
-	hash_insert(super, DAXFS_KEY_MAKE(DAXFS_KEY_INODE, (uint64_t)i + 1),
-		    ref);
-	return ref;
 }
 
-static uint64_t write_name(struct daxfs_super *super, const struct name *name,
-			   struct daxfs_inode_entry *parent)
+static void write_name(struct daxfs_super *super, const struct layout *l,
+		       uint32_t i)
 {
-	uint64_t ref = DAXFS_REF_MAKE(pool_alloc(super,
-					sizeof(struct daxfs_dirent_entry)));
-	struct daxfs_dirent_entry *de = pool_ptr(super, ref);
+	struct daxfs_dirent_entry *de = at(super, l->name_offset);
+	struct daxfs_inode_entry *parent = at(super, l->inode_offset);
+	struct daxfs_bucket *bucket = at(super, l->bucket_offset);
+	const struct name *name = &names[i];
 	uint64_t parent_ino = (uint64_t)name->parent + 1;
 	uint64_t ino = (uint64_t)name->child + 1;
 	size_t len = strlen(name->name);
 
-	de->type = htole32(DAXFS_KEY_DIRENT);
+	de += i;
+	parent += name->parent;
+	bucket += daxfs_name_hash(parent_ino, name->name, len) &
+		  (l->buckets - 1);
+
 	de->name_len = htole32(len);
 	de->parent_ino = htole64(parent_ino);
 	de->child = htole64(DAXFS_CHILD_MAKE(inodes[name->child].st.st_mode, 0,
@@ -480,21 +469,19 @@ static uint64_t write_name(struct daxfs_super *super, const struct name *name,
 	de->host = htole64(ino);
 	memcpy(de->name, name->name, len);
 	de->dir_next = parent->children;
-	parent->children = htole64(ref);
-	hash_insert(super, daxfs_dirent_key(parent_ino, name->name, len), ref);
-	return ref;
+	parent->children = htole64((uint64_t)i + 1);
+	de->next = bucket->head;
+	bucket->head = parent->children;
 }
 
 static int write_region(void *mem, const struct layout *l)
 {
 	struct daxfs_super *super = mem;
-	uint64_t *refs = calloc(inode_count, sizeof(*refs));
 	uint64_t fsid;
 	uint32_t i;
 
-	if (!refs || getrandom(&fsid, sizeof(fsid), 0) != sizeof(fsid)) {
+	if (getrandom(&fsid, sizeof(fsid), 0) != sizeof(fsid)) {
 		perror("mkdaxfs");
-		free(refs);
 		return -1;
 	}
 
@@ -507,8 +494,10 @@ static int write_region(void *mem, const struct layout *l)
 	super->total_size = htole64(l->total);
 	super->fsid = htole64(fsid);
 	super->bucket_offset = htole64(l->bucket_offset);
-	super->pool_offset = htole64(l->pool_offset);
-	super->pool_size = htole64(l->pool_size);
+	super->inode_offset = htole64(l->inode_offset);
+	super->name_offset = htole64(l->name_offset);
+	super->link_offset = htole64(l->link_offset);
+	super->link_size = htole64(l->link_size);
 	super->set_offset = htole64(l->set_offset);
 	super->pin_offset = htole64(l->pin_offset);
 	super->fill_offset = htole64(l->fill_offset);
@@ -516,25 +505,16 @@ static int write_region(void *mem, const struct layout *l)
 	super->bucket_count = htole32(l->buckets);
 	super->set_count = htole32(l->sets);
 	super->max_inodes = htole32(l->inodes);
+	super->max_names = htole32(l->inodes);
 	super->next_ino = htole64((uint64_t)inode_count + 1);
+	super->next_name = htole64((uint64_t)name_count + 1);
 	/* A mount of an earlier region here must not find its id again */
 	super->id_count = htole64(time(NULL));
 
 	for (i = 0; i < inode_count; i++)
-		refs[i] = write_inode(super, i);
-	for (i = 0; i < name_count; i++) {
-		struct daxfs_inode_entry *parent, *child;
-		uint64_t ref;
-
-		parent = pool_ptr(super, refs[names[i].parent]);
-		child = pool_ptr(super, refs[names[i].child]);
-		ref = write_name(super, &names[i], parent);
-		if (inodes[names[i].child].first_name == i) {
-			child->name = htole64(ref);
-			child->host_name = htole64(ref);
-		}
-	}
-	free(refs);
+		write_inode(super, l, i);
+	for (i = 0; i < name_count; i++)
+		write_name(super, l, i);
 
 	__atomic_store_n(&super->magic, htole32(DAXFS_SUPER_MAGIC),
 			 __ATOMIC_RELEASE);
