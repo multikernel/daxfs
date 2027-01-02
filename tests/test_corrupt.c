@@ -16,16 +16,6 @@
 #include "peer.h"
 
 /* From linux/dma-heap.h */
-struct dma_heap_allocation_data {
-	uint64_t len;
-	uint32_t fd;
-	uint32_t fd_flags;
-	uint64_t heap_flags;
-};
-#define DMA_HEAP_IOC_MAGIC	'H'
-#define DMA_HEAP_IOCTL_ALLOC	_IOWR(DMA_HEAP_IOC_MAGIC, 0x0, \
-				      struct dma_heap_allocation_data)
-
 #define PARTICIPANTS	2
 #define BUCKETS		16
 
@@ -45,20 +35,6 @@ struct region {
 
 static size_t page, data_offset, total_size;
 static const char *heap, *mnt;
-
-static int alloc_region(void)
-{
-	struct dma_heap_allocation_data alloc = {
-		.len = total_size,
-		.fd_flags = O_RDWR | O_CLOEXEC,
-	};
-	int fd = open(heap, O_RDWR);
-
-	if (fd < 0 || ioctl(fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0)
-		die(heap);
-	close(fd);
-	return alloc.fd;
-}
 
 static void insert(struct region *r, uint64_t key, uint64_t ref)
 {
@@ -198,7 +174,7 @@ static const struct {
 
 static int check(unsigned int i)
 {
-	int fd = alloc_region(), names = 0, mounted, err = 0, want_err, j;
+	int fd = heap_alloc(heap, total_size), names = 0, mounted, err = 0, want_err, j;
 	struct region *r = mmap(NULL, total_size, PROT_READ | PROT_WRITE,
 				MAP_SHARED, fd, 0);
 	struct dirent *de;

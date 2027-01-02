@@ -42,7 +42,8 @@ jobs:
 
       - name: Build
         run: |
-          make KDIR="/lib/modules/$KVER/build"
+          make KDIR="/lib/modules/$KVER/build" CRASH_TEST=1
+          modinfo -p daxfs/daxfs.ko | grep flush_steps
           make tests
 
       - name: Allow access to KVM and the kernel image

@@ -25,6 +25,7 @@ It is made for [multikernel](https://github.com/multikernel), where several kern
 ```bash
 make              # kernel module and tools
 make tests        # test programs, run them with tests/test_daxfs.sh as root
+make CRASH_TEST=1 # module that can also be tested for crashes
 ```
 
 Linux 6.8 or later is needed.
