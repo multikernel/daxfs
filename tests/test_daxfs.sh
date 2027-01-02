@@ -197,6 +197,21 @@ t_swap_names() {
     same "$(cat "$MNT/swap1" "$MNT/swap2")" $'2\n1' && host_matches
 }
 
+# Each file has to wait for the next one to leave
+t_rotate_names() {
+    local i round
+
+    for i in 1 2 3 4 5; do echo "log $i" > "$MNT/log.$i" || return 1; done
+    for round in 1 2 3; do
+        sync -f "$MNT" || return 1
+        for i in 4 3 2 1; do
+            mv "$MNT/log.$i" "$MNT/log.$((i + 1))" || return 1
+        done
+        echo "round $round" > "$MNT/log.1" && host_matches || return 1
+    done
+    same "$(cat "$MNT"/log.?)" $'round 3\nround 2\nround 1\nlog 1\nlog 2'
+}
+
 t_atomic_replace() {
     local i
 
@@ -453,6 +468,23 @@ t_peer_keeps_open() {
     return 1
 }
 
+# The file that is replaced is open, so the host has to keep it elsewhere
+t_replace_open() {
+    local i writer ret=0
+
+    echo old > "$MNT/used" && sync -f "$MNT" || return 1
+    for i in $(seq 200); do
+        exec 3< "$PEER/used" && echo "new $i" > "$MNT/used.tmp" &&
+            mv "$MNT/used.tmp" "$MNT/used" && sync -f "$MNT" || exit 1
+    done &
+    writer=$!
+    while kill -0 $writer 2>/dev/null; do
+        [ -e "$SRC/used" ] || { echo "no file on the host"; ret=1; break; }
+    done
+    wait $writer || ret=1
+    [ $ret = 0 ] && host_matches
+}
+
 t_peers_race() {
     "$SCRIPT_DIR/test_peers" "$MNT" "$PEER" && host_matches
 }
@@ -518,6 +550,7 @@ main() {
     check "Changes reach the host" t_changes_reach_host
     check "Names are used again for something else" t_names_reused
     check "Files swap their names" t_swap_names
+    check "Files move up one name each" t_rotate_names
     check "Replacing a file reaches the host in one step" t_atomic_replace
     check "A file is complete when it replaces another on the host" \
         t_replace_during_flush
@@ -551,6 +584,8 @@ main() {
     check "Both mounts see changes at once" t_peer_sees
     check "A file that the other mount deletes stays while it is open" \
         t_peer_keeps_open
+    check "A file that is in use is replaced on the host in one step" \
+        t_replace_open
     check "Two mounts change the same files" t_peers_race
     check "Cached lookups are checked again" \
         "$SCRIPT_DIR/test_revalidate" peer "$MNT" rv_base.txt

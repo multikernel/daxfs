@@ -15,6 +15,7 @@
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved.
  */
 
+#include <linux/bsearch.h>
 #include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -643,9 +644,14 @@ static int host_rename(struct daxfs_host *host, char *from, char *to)
 	new = host_lookup(new_dir->f_path.dentry, to);
 	ret = PTR_ERR_OR_ZERO(new);
 	if (!ret) {
-		ret = host_vfs_rename(mnt_idmap(host->root.mnt),
-				      old_dir->f_path.dentry, old,
-				      new_dir->f_path.dentry, new);
+		/* A rename between two names of one file would keep both */
+		if (d_inode(old) == d_inode(new))
+			ret = vfs_unlink(mnt_idmap(host->root.mnt),
+					 file_inode(old_dir), old, NULL);
+		else
+			ret = host_vfs_rename(mnt_idmap(host->root.mnt),
+					      old_dir->f_path.dentry, old,
+					      new_dir->f_path.dentry, new);
 		dput(new);
 	}
 out_old:
@@ -660,6 +666,41 @@ out:
 out_dirs:
 	fput(new_dir);
 	fput(old_dir);
+	return ret;
+}
+
+/* Give @file another name. It is fine if it has that name already. */
+static int host_link(struct daxfs_host *host, struct file *file, char *path)
+{
+	struct file *dir = open_parent(host, &path);
+	struct dentry *dentry;
+	int ret;
+
+	if (IS_ERR(dir))
+		return PTR_ERR(dir);
+	ret = mnt_want_write(host->root.mnt);
+	if (ret)
+		goto out;
+
+	inode_lock_nested(file_inode(dir), I_MUTEX_PARENT);
+	dentry = host_lookup(dir->f_path.dentry, path);
+	if (IS_ERR(dentry)) {
+		ret = PTR_ERR(dentry);
+	} else {
+		if (d_really_is_negative(dentry))
+			ret = vfs_link(file->f_path.dentry,
+				       mnt_idmap(host->root.mnt),
+				       file_inode(dir), dentry, NULL);
+		else if (host_ino(&(struct path) { .mnt = host->root.mnt,
+						   .dentry = dentry }) !=
+			 host_ino(&file->f_path))
+			ret = -EEXIST;
+		dput(dentry);
+	}
+	inode_unlock(file_inode(dir));
+	mnt_drop_write(host->root.mnt);
+out:
+	fput(dir);
 	return ret;
 }
 
@@ -755,7 +796,8 @@ static int vacate(struct daxfs_info *info, struct daxfs_dirent_entry *de)
 	path = host_path(info, entry, here, host->path);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
-	if (keep) {
+	/* After stage_link(), it is in the stage directory already */
+	if (keep && daxfs_load64(&entry->host_name) != DAXFS_HOST_STAGED) {
 		staged = host_path(info, entry, DAXFS_HOST_STAGED, host->path2);
 		ret = host_rename(host, path, staged);
 		note_dir(info, DAXFS_HOST_STAGED);
@@ -773,6 +815,27 @@ static int vacate(struct daxfs_info *info, struct daxfs_dirent_entry *de)
 		daxfs_publish64(&entry->host_name, other);
 	smp_wmb();
 	daxfs_publish64(&de->host, 0);
+	return 0;
+}
+
+/* Have a file in the stage directory as well as where it is */
+static int stage_link(struct daxfs_info *info, struct daxfs_inode_entry *entry)
+{
+	struct daxfs_host *host = info->host;
+	struct file *file;
+	char *staged;
+	int ret;
+
+	file = open_host_file(info, entry, O_PATH, host->path);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	staged = host_path(info, entry, DAXFS_HOST_STAGED, host->path);
+	ret = IS_ERR(staged) ? PTR_ERR(staged) : host_link(host, file, staged);
+	fput(file);
+	if (ret)
+		return ret;
+	note_dir(info, DAXFS_HOST_STAGED);
+	daxfs_publish64(&entry->host_name, DAXFS_HOST_STAGED);
 	return 0;
 }
 
@@ -901,6 +964,7 @@ struct dirty_inode {
 	struct daxfs_inode_entry *entry;
 	u64 change;
 	u64 name;	/* Where it was before the dirty pages were collected */
+	bool placed;
 	int err;
 };
 
@@ -999,12 +1063,66 @@ static int flush_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	return ret;
 }
 
+static int cmp_inodes(const void *a, const void *b)
+{
+	u64 x = le64_to_cpu(((const struct dirty_inode *)a)->entry->ino);
+	u64 y = le64_to_cpu(((const struct dirty_inode *)b)->entry->ino);
+
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * Prepare for another file to replace @over at the host path of @de in one
+ * step. Returns -EINPROGRESS if @over should move to its new name first. With
+ * @force it goes to the stage directory until then.
+ */
+static int make_replaceable(struct daxfs_info *info, struct flush *f,
+			    struct daxfs_inode_entry *over,
+			    struct daxfs_dirent_entry *de, bool force)
+{
+	u64 here = daxfs_pool_ref(info, de), other;
+	struct dirty_inode *moving, key = { .entry = over };
+	int ret;
+
+	if (S_ISDIR(le32_to_cpu(over->mode)))
+		return vacate(info, de);
+	if (daxfs_load64(&over->host_name) != here)
+		return 0;
+
+	if (daxfs_entry_has_flag(over, DAXFS_INODE_HARDLINK)) {
+		other = other_host_name(info, over, de);
+		if (other) {
+			daxfs_publish64(&over->host_name, other);
+			return 0;
+		}
+	} else if (daxfs_load32(&over->nlink)) {
+		/* If this flush does not move it, a crash would lose its name */
+		moving = bsearch(&key, f->inodes, f->inode_count, sizeof(key),
+				 cmp_inodes);
+		if (!moving || moving->placed || moving->err ||
+		    moving->name == here)
+			return -EAGAIN;
+		if (!force)
+			return -EINPROGRESS;
+	}
+	if (!daxfs_load32(&over->nlink) && !daxfs_load64(&over->users))
+		return 0;
+
+	ret = stage_link(info, over);
+	/* Not every filesystem has hard links, and their number is limited */
+	if (ret == -EPERM || ret == -EOPNOTSUPP || ret == -EMLINK)
+		ret = vacate(info, de);
+	return ret;
+}
+
 /*
  * Move a file whose data is on disk to the name it had when the flush began. If
  * it was renamed since then, it may also have been written to, and this data is
- * not on disk yet. Returns -EAGAIN if it has to wait for the next flush.
+ * not on disk yet. Returns -EAGAIN if it has to wait for the next flush, or
+ * -EINPROGRESS, see make_replaceable().
  */
-static int place_file(struct daxfs_info *info, struct dirty_inode *dirty)
+static int place_file(struct daxfs_info *info, struct flush *f,
+		      struct dirty_inode *dirty, bool force)
 {
 	struct daxfs_host *host = info->host;
 	struct daxfs_inode_entry *entry = dirty->entry;
@@ -1039,15 +1157,9 @@ static int place_file(struct daxfs_info *info, struct dirty_inode *dirty)
 		over = daxfs_tree_inode(info, le64_to_cpu(de->host));
 		if (!over)
 			return -EIO;
-		/* If nobody needs the old file, replace it in one step */
-		if (S_ISDIR(le32_to_cpu(over->mode)) ||
-		    daxfs_entry_has_flag(over, DAXFS_INODE_HARDLINK) ||
-		    daxfs_load32(&over->nlink) || daxfs_load64(&over->users)) {
-			ret = vacate(info, de);
-			if (ret)
-				return ret;
-			over = NULL;
-		}
+		ret = make_replaceable(info, f, over, de, force);
+		if (ret)
+			return ret;
 	}
 
 	from_path = host_path(info, entry, from, host->path);
@@ -1068,7 +1180,7 @@ static int place_file(struct daxfs_info *info, struct dirty_inode *dirty)
 	old = from & 1 ? daxfs_tree_dirent_ref(info, from) : NULL;
 	if (old && old->host == entry->ino)
 		daxfs_publish64(&old->host, 0);
-	if (over)
+	if (over && daxfs_load64(&over->host_name) == to)
 		daxfs_publish64(&over->host_name, DAXFS_HOST_NONE);
 	return 0;
 }
@@ -1095,14 +1207,6 @@ static int grow(void **array, size_t *cap, size_t count, size_t size)
 	*array = new;
 	*cap = new_cap;
 	return 0;
-}
-
-static int cmp_inodes(const void *a, const void *b)
-{
-	u64 x = le64_to_cpu(((const struct dirty_inode *)a)->entry->ino);
-	u64 y = le64_to_cpu(((const struct dirty_inode *)b)->entry->ino);
-
-	return x < y ? -1 : x > y;
 }
 
 static int cmp_pages(const void *a, const void *b)
@@ -1211,6 +1315,42 @@ static void flush_files(struct daxfs_info *info, struct flush *f)
 			dirty->err = ret;
 		cond_resched();
 	}
+}
+
+/*
+ * Move files to their names. One that another file has to leave first waits for
+ * it, as long as that gets anywhere. Files that swap names do not.
+ */
+static void place_files(struct daxfs_info *info, struct flush *f)
+{
+	bool force = false, waiting, moved;
+	size_t i;
+
+	do {
+		waiting = moved = false;
+		for (i = 0; i < f->inode_count; i++) {
+			struct dirty_inode *dirty = &f->inodes[i];
+			int ret;
+
+			if (dirty->placed || dirty->err ||
+			    S_ISDIR(daxfs_load32(&dirty->entry->mode)) ||
+			    !daxfs_load64(&dirty->entry->host_name))
+				continue;
+			ret = place_file(info, f, dirty, force);
+			if (ret == -EINPROGRESS) {
+				waiting = true;
+				continue;
+			}
+			dirty->placed = true;
+			dirty->err = ret;
+			if (ret != -EAGAIN)
+				note_error(info, f, dirty->entry, ret);
+			force = false;
+			moved = true;
+		}
+		force = !moved;
+		cond_resched();
+	} while (waiting);
 }
 
 /* Delete what has no name any more */
@@ -1411,16 +1551,7 @@ static void flush_all(struct daxfs_info *info)
 		goto out;
 
 	flush_files(info, &f);
-	for (i = 0; i < f.inode_count; i++) {
-		struct dirty_inode *dirty = &f.inodes[i];
-
-		if (dirty->err || S_ISDIR(daxfs_load32(&dirty->entry->mode)) ||
-		    !daxfs_load64(&dirty->entry->host_name))
-			continue;
-		dirty->err = place_file(info, dirty);
-		if (dirty->err != -EAGAIN)
-			note_error(info, &f, dirty->entry, dirty->err);
-	}
+	place_files(info, &f);
 	flush_deleted(info, &f);
 	flush_dirs(info, &f);
 
