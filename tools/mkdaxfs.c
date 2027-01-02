@@ -52,6 +52,11 @@ struct dma_heap_allocation_data {
 #define DMA_HEAP_IOCTL_ALLOC	_IOWR(DMA_HEAP_IOC_MAGIC, 0x0, \
 				      struct dma_heap_allocation_data)
 
+/* Older headers do not have it */
+#ifndef STATX_ATTR_MOUNT_ROOT
+#define STATX_ATTR_MOUNT_ROOT	0x2000
+#endif
+
 /* From lazy_cma.h */
 #define LAZY_CMA_IOC_MAGIC	'H'
 #define LAZY_CMA_NAME_MAX	64

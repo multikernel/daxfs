@@ -7,7 +7,6 @@
 #include <dirent.h>
 #include <endian.h>
 #include <errno.h>
-#include <linux/dma-heap.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -15,6 +14,17 @@
 #include <sys/stat.h>
 
 #include "peer.h"
+
+/* From linux/dma-heap.h */
+struct dma_heap_allocation_data {
+	uint64_t len;
+	uint32_t fd;
+	uint32_t fd_flags;
+	uint64_t heap_flags;
+};
+#define DMA_HEAP_IOC_MAGIC	'H'
+#define DMA_HEAP_IOCTL_ALLOC	_IOWR(DMA_HEAP_IOC_MAGIC, 0x0, \
+				      struct dma_heap_allocation_data)
 
 #define PARTICIPANTS	2
 #define BUCKETS		16
