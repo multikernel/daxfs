@@ -333,11 +333,13 @@ static void place(struct layout *l, uint64_t sets)
 
 /*
  * Make room for @room inodes and as many names, and use the rest of @size for
- * the page cache. Without a size, the cache has room for all files.
+ * the page cache. Without a size, the cache has room for all files, and half as
+ * much again: a page only fits in one set, and some sets get more than others.
  */
 static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 {
-	uint64_t cache = data_size > MIN_CACHE_SIZE ? data_size : MIN_CACHE_SIZE;
+	uint64_t wanted = data_size + data_size / 2;
+	uint64_t cache = wanted > MIN_CACHE_SIZE ? wanted : MIN_CACHE_SIZE;
 	uint64_t used = inode_count > name_count ? inode_count : name_count;
 	uint64_t buckets = 1, set_bytes = (uint64_t)DAXFS_SET_SLOTS * page_size;
 	uint64_t sets;

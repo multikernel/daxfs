@@ -55,7 +55,7 @@ To reboot or to start over, unmount everything, which writes back all changes, a
 | `-H, --heap PATH` | Allocate from a DMA heap, needs `-m` |
 | `-D, --dax PATH` | Use a device, such as `/dev/dax0.0` or `/dev/lazy_cma` |
 | `-p, --phys ADDR` | Use memory at this address, with `-D /dev/mem` |
-| `-s, --size SIZE` | Size of the region (default: enough to cache all files) |
+| `-s, --size SIZE` | Size of the region (default: enough to cache all files, about 1.5 times their size) |
 | `-m, --mountpoint DIR` | Mount it there, and do the disk I/O from this mount |
 | `-i, --inodes N` | Room for this many files and names (default: one per 8 KB of the region) |
 | `-n, --participants N` | How many mounts can share the region (default 16, at most 63) |
