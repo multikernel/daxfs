@@ -8,6 +8,7 @@
 #define _DAXFS_HOST_H
 
 #include <linux/path.h>
+#include <linux/rwsem.h>
 #include "daxfs.h"
 
 #define OPEN_FILES		16	/* Files the fill thread keeps open */
@@ -16,6 +17,14 @@ struct daxfs_host {
 	struct path root;
 	struct task_struct *fill_thread;
 	struct task_struct *flush_thread;
+
+	/*
+	 * The flush thread holds it while a file leaves its path, until
+	 * host_name says where it is now. The fill thread holds it from looking
+	 * at host_name until it has the file open. This also keeps the names of
+	 * the path from being used again, as they first have to leave the host.
+	 */
+	struct rw_semaphore names_lock;
 
 	struct {
 		struct file *file;
@@ -42,8 +51,6 @@ int host_truncate(struct file *file, loff_t size);
 /* host.c */
 char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 		u64 where, char *buf);
-bool host_file_at(struct daxfs_info *info, struct daxfs_inode_entry *entry,
-		  u64 where, char *buf);
 struct file *open_host_file(struct daxfs_info *info,
 			    struct daxfs_inode_entry *entry, int flags,
 			    char *buf);

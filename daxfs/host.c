@@ -35,8 +35,14 @@
  * ============================================================================
  */
 
-static char *build_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
-			u64 where, char *buf)
+/*
+ * Write the path below the export directory of an inode that is at @where, see
+ * DAXFS_HOST_*. The inode does not matter if this is a name. Returns a pointer
+ * into @buf, which has PATH_MAX bytes, or -ENOENT if a parent is not on the host
+ * yet.
+ */
+char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
+		u64 where, char *buf)
 {
 	char *pos = buf + PATH_MAX - 1;
 
@@ -85,94 +91,27 @@ static char *build_path(struct daxfs_info *info, struct daxfs_inode_entry *entry
 	return pos;
 }
 
-/*
- * Write the path below the export directory of an inode that is at @where, see
- * DAXFS_HOST_*. The inode does not matter if this is a name. Returns a pointer
- * into @buf, which has PATH_MAX bytes, or -ENOENT if a parent is not on the host
- * yet.
- */
-char *host_path(struct daxfs_info *info, struct daxfs_inode_entry *entry,
-		u64 where, char *buf)
-{
-	char *path;
-	u64 epoch;
-
-	/* The fill thread can be here while the flush thread frees names */
-	do {
-		epoch = daxfs_names_begin(info);
-		path = build_path(info, entry, where, buf);
-	} while (daxfs_names_reused(info, epoch));
-	return path;
-}
-
-/* Is the host file of @entry at @where? */
-bool host_file_at(struct daxfs_info *info, struct daxfs_inode_entry *entry,
-		  u64 where, char *buf)
-{
-	char *path = host_path(info, entry, where, buf);
-	bool dir;
-
-	return !IS_ERR(path) && entry->host_ino &&
-	       host_ino_at(info->host, path, &dir) ==
-			le64_to_cpu(entry->host_ino) &&
-	       dir == S_ISDIR(daxfs_load32(&entry->mode));
-}
-
-/*
- * Find the host file of @entry. It may have moved without host_name saying
- * so yet, while the fill thread looks for it.
- */
-static u64 find_host_file(struct daxfs_info *info,
-			  struct daxfs_inode_entry *entry, char *buf)
-{
-	u64 places[] = {
-		daxfs_load64(&entry->host_name),
-		daxfs_load64(&entry->name),
-		DAXFS_HOST_STAGED,
-	};
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(places); i++)
-		if (places[i] && host_file_at(info, entry, places[i], buf))
-			return places[i];
-	return DAXFS_HOST_NONE;
-}
-
+/* Takes names_lock, so the caller must not hold it */
 struct file *open_host_file(struct daxfs_info *info,
 			    struct daxfs_inode_entry *entry, int flags,
 			    char *buf)
 {
+	struct daxfs_host *host = info->host;
 	struct file *file;
 	char *path;
-	u64 where;
-	int tries;
 
-	for (tries = 0; tries < 3; tries++) {
-		path = host_path(info, entry, daxfs_load64(&entry->host_name),
-				 buf);
-		file = IS_ERR(path) ? ERR_CAST(path) :
-				      host_open(info->host, path, flags, 0);
-		if (!IS_ERR(file)) {
-			if (host_ino(&file->f_path) ==
-			    daxfs_load64(&entry->host_ino))
-				return file;
-			fput(file);
-		}
+	down_read(&host->names_lock);
+	path = host_path(info, entry, daxfs_load64(&entry->host_name), buf);
+	file = IS_ERR(path) ? ERR_CAST(path) : host_open(host, path, flags, 0);
+	up_read(&host->names_lock);
 
-		where = find_host_file(info, entry, buf);
-		path = where ? host_path(info, entry, where, buf) :
-			       ERR_PTR(-ENOENT);
-		file = IS_ERR(path) ? ERR_CAST(path) :
-				      host_open(info->host, path, flags, 0);
-		if (!IS_ERR(file)) {
-			if (host_ino(&file->f_path) ==
-			    daxfs_load64(&entry->host_ino))
-				return file;
-			fput(file);
-		}
-		msleep(1);
+	/* Someone may have changed the directory behind our back */
+	if (!IS_ERR(file) &&
+	    host_ino(&file->f_path) != daxfs_load64(&entry->host_ino)) {
+		fput(file);
+		return ERR_PTR(-ESTALE);
 	}
-	return IS_ERR(file) ? file : ERR_PTR(-ESTALE);
+	return file;
 }
 
 /*
@@ -294,15 +233,17 @@ static int keep_elsewhere(struct daxfs_info *info,
 		return 0;
 
 	ret = dir ? -EPERM : stage_link(info, entry);
+	down_write(&info->host->names_lock);
 	/* Not every filesystem has hard links, and their number is limited */
 	if (ret == -EPERM || ret == -EOPNOTSUPP || ret == -EMLINK ||
 	    ret == -ENOENT)
 		ret = stage_move(info, entry, ref);
-	if (ret)
-		return ret;
-	note_dir(info, DAXFS_HOST_STAGED);
-	daxfs_publish64(&entry->host_name, DAXFS_HOST_STAGED);
-	return 0;
+	if (!ret)
+		daxfs_publish64(&entry->host_name, DAXFS_HOST_STAGED);
+	up_write(&info->host->names_lock);
+	if (!ret)
+		note_dir(info, DAXFS_HOST_STAGED);
+	return ret;
 }
 
 /* Clear the host path of @de, as the name is gone or is now a directory */
@@ -324,16 +265,20 @@ static int vacate(struct daxfs_info *info, struct daxfs_dirent_entry *de)
 	path = host_path(info, entry, here, host->path);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
+	down_write(&host->names_lock);
 	ret = host_remove(host, path);
-	/* -ENOENT: it was moved, or a kernel died before it could record it */
-	if (ret && ret != -ENOENT)
-		return ret;
-
-	note_dir(info, here);
-	if (daxfs_load64(&entry->host_name) == here)
-		daxfs_publish64(&entry->host_name, DAXFS_HOST_NONE);
-	daxfs_publish64(&de->host, 0);
-	return 0;
+	/* It was moved, or a kernel died before it could record it */
+	if (ret == -ENOENT)
+		ret = 0;
+	if (!ret) {
+		if (daxfs_load64(&entry->host_name) == here)
+			daxfs_publish64(&entry->host_name, DAXFS_HOST_NONE);
+		daxfs_publish64(&de->host, 0);
+	}
+	up_write(&host->names_lock);
+	if (!ret)
+		note_dir(info, here);
+	return ret;
 }
 
 static int make_dir(struct daxfs_info *info, struct daxfs_inode_entry *entry)
@@ -635,20 +580,25 @@ static int move_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	if (IS_ERR(from_path) || IS_ERR(to_path))
 		return IS_ERR(from_path) ? PTR_ERR(from_path) :
 					   PTR_ERR(to_path);
+	old = daxfs_host_is_name(from) ? daxfs_tree_name(info, from) : NULL;
+
+	down_write(&host->names_lock);
 	ret = host_rename(host, from_path, to_path);
 	if (ret)
-		return ret;
-	note_dir(info, from);
-	note_dir(info, ref);
-
+		goto out;
 	if (over && daxfs_load64(&over->host_name) == ref)
 		daxfs_publish64(&over->host_name, DAXFS_HOST_NONE);
 	daxfs_publish64(&to->host, le64_to_cpu(entry->ino));
-	old = daxfs_host_is_name(from) ? daxfs_tree_name(info, from) : NULL;
 	if (old && old->host == entry->ino)
 		daxfs_publish64(&old->host, 0);
 	daxfs_publish64(&entry->host_name, ref);
-	return 0;
+out:
+	up_write(&host->names_lock);
+	if (!ret) {
+		note_dir(info, from);
+		note_dir(info, ref);
+	}
+	return ret;
 }
 
 /* Is the host path @here all that a file has, until the next flush? */
@@ -1230,6 +1180,7 @@ int daxfs_host_start(struct daxfs_info *info, const char *path)
 	if (!host)
 		return -ENOMEM;
 	xa_init(&host->dirs);
+	init_rwsem(&host->names_lock);
 	ret = kern_path(path, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &host->root);
 	if (ret) {
 		pr_err("daxfs: cannot open '%s': %d\n", path, ret);
