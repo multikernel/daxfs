@@ -547,8 +547,8 @@ main() {
 
     make_source
     check "Files larger than the cache" t_small_cache
-    check "The default region has room for all files" t_default_size
     check "Unmount and create the region again" t_remount
+    check "The default region has room for all files" t_default_size
     check "mkdaxfs copes with odd directories" t_mkdaxfs
     check "A file is found after a million names came and went" t_large_dir
     check "Corrupt regions" t_corrupt
