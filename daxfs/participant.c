@@ -334,9 +334,22 @@ static void housekeeping(struct work_struct *work)
 	schedule_delayed_work(&info->housekeeping, HOUSEKEEPING_INTERVAL);
 }
 
+/* Returns the index of the entry in the participant table that is now ours */
+static int claim_entry(struct daxfs_info *info, u64 count)
+{
+	u32 i;
+
+	for (i = 0; i < info->participant_count; i++)
+		if (!daxfs_cas64(&info->super->participants[i].id, 0,
+				 DAXFS_ID_MAKE(count, i)))
+			return i;
+	return -EBUSY;
+}
+
 int daxfs_join(struct daxfs_info *info, bool recover)
 {
 	u64 count = daxfs_add64(&info->super->id_count, 1);
+	int idx;
 	u32 i;
 
 	if (recover) {
@@ -349,24 +362,22 @@ int daxfs_join(struct daxfs_info *info, bool recover)
 		}
 	}
 
-	for (i = 0; i < info->participant_count; i++) {
-		u64 id = DAXFS_ID_MAKE(count, i);
-
-		if (daxfs_cas64(&info->super->participants[i].id, 0, id))
-			continue;
-		info->idx = i;
-		info->id = id;
-		daxfs_publish64(&info->super->participants[i].epoch,
-				daxfs_observe64(&info->super->name_epoch));
-		INIT_DELAYED_WORK(&info->housekeeping, housekeeping);
-		INIT_DELAYED_WORK(&info->epoch_work, epoch_work);
-		schedule_delayed_work(&info->housekeeping, 0);
-		schedule_delayed_work(&info->epoch_work, EPOCH_INTERVAL);
-		return 0;
+	idx = claim_entry(info, count);
+	if (idx < 0) {
+		pr_err("daxfs: all %u participants are in use, see -n of mkdaxfs, or the recover option after a reboot\n",
+		       info->participant_count);
+		return idx;
 	}
-	pr_err("daxfs: all %u participants are in use, see -n of mkdaxfs, or the recover option after a reboot\n",
-	       info->participant_count);
-	return -EBUSY;
+	info->idx = idx;
+	info->id = DAXFS_ID_MAKE(count, idx);
+	daxfs_publish64(&info->super->participants[idx].epoch,
+			daxfs_observe64(&info->super->name_epoch));
+
+	INIT_DELAYED_WORK(&info->housekeeping, housekeeping);
+	INIT_DELAYED_WORK(&info->epoch_work, epoch_work);
+	schedule_delayed_work(&info->housekeeping, 0);
+	schedule_delayed_work(&info->epoch_work, EPOCH_INTERVAL);
+	return 0;
 }
 
 /* Everything this mount had in use has been given back */
