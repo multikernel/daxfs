@@ -566,12 +566,11 @@ static inline int sys_move_mount(int from_dfd, const char *from_path,
 		       to_dfd, to_path, flags);
 }
 
-/* Mount a dma-buf, or memory at @phys if there is none */
-static int mount_region(int dmabuf_fd, unsigned long long phys, size_t size,
-			const char *src_dir, const char *mountpoint)
+/* mount(8) cannot do this, as only this process has the dma-buf */
+static int mount_dmabuf(int dmabuf_fd, const char *src_dir,
+			const char *mountpoint)
 {
 	int fs_fd, mnt_fd, ret;
-	char buf[64];
 
 	fs_fd = sys_fsopen("daxfs", 0);
 	if (fs_fd < 0) {
@@ -579,17 +578,7 @@ static int mount_region(int dmabuf_fd, unsigned long long phys, size_t size,
 		return -1;
 	}
 
-	if (dmabuf_fd >= 0) {
-		ret = sys_fsconfig(fs_fd, FSCONFIG_SET_FD, "dmabuf", NULL,
-				   dmabuf_fd);
-	} else {
-		snprintf(buf, sizeof(buf), "0x%llx", phys);
-		ret = sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "phys", buf, 0);
-		snprintf(buf, sizeof(buf), "%zu", size);
-		if (!ret)
-			ret = sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "size",
-					   buf, 0);
-	}
+	ret = sys_fsconfig(fs_fd, FSCONFIG_SET_FD, "dmabuf", NULL, dmabuf_fd);
 	if (!ret)
 		ret = sys_fsconfig(fs_fd, FSCONFIG_SET_STRING, "export",
 				   src_dir, 0);
@@ -746,7 +735,7 @@ static void print_version(void)
 
 static void print_usage(const char *prog)
 {
-	fprintf(stderr, "Usage: %s -d DIR (-H HEAP | -D DEVICE) [OPTIONS]\n", prog);
+	fprintf(stderr, "Usage: %s -d DIR (-H HEAP -m MOUNTPOINT | -D DEVICE) [OPTIONS]\n", prog);
 	fprintf(stderr, "\nCreate a daxfs region in front of a directory. Changes are written back to it.\n");
 	fprintf(stderr, "\nOptions:\n");
 	fprintf(stderr, "  -d, --directory DIR    The directory. Only access it through daxfs from now on\n");
@@ -754,7 +743,7 @@ static void print_usage(const char *prog)
 	fprintf(stderr, "  -D, --dax PATH         Use a device (e.g., /dev/dax0.0, /dev/lazy_cma)\n");
 	fprintf(stderr, "  -p, --phys ADDR        Use memory at this address, with -D /dev/mem\n");
 	fprintf(stderr, "  -s, --size SIZE        Size of the region (default: enough to cache all files)\n");
-	fprintf(stderr, "  -m, --mountpoint DIR   Mount it there, and do the disk I/O from this mount\n");
+	fprintf(stderr, "  -m, --mountpoint DIR   Mount memory from a heap there, and do the disk I/O from this mount\n");
 	fprintf(stderr, "  -i, --inodes N         Room for this many files and names (default: one per 8 KB)\n");
 	fprintf(stderr, "  -n, --participants N   How many mounts can share the region (default: %d, at most %d)\n",
 		DAXFS_DEFAULT_PARTICIPANTS, DAXFS_MAX_PARTICIPANTS);
@@ -762,7 +751,7 @@ static void print_usage(const char *prog)
 	fprintf(stderr, "  -h, --help             Show this help\n");
 	fprintf(stderr, "\nExamples:\n");
 	fprintf(stderr, "  %s -d /srv/data -H /dev/dma_heap/system -m /mnt\n", prog);
-	fprintf(stderr, "  %s -d /srv/data -D /dev/dax0.0 -m /mnt\n", prog);
+	fprintf(stderr, "  %s -d /srv/data -D /dev/dax0.0\n", prog);
 	fprintf(stderr, "  %s -d /srv/data -D /dev/mem -p 0x100000000 -s 1G\n", prog);
 }
 
@@ -884,6 +873,10 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "Error: -H/--heap needs -m/--mountpoint, or the memory is lost again\n");
 		return 1;
 	}
+	if (dax_path && mountpoint) {
+		fprintf(stderr, "Error: -m/--mountpoint only goes with -H/--heap, use mount for a device\n");
+		return 1;
+	}
 
 	printf("Scanning %s...\n", src_dir);
 	if (scan(src_dir) < 0)
@@ -910,12 +903,12 @@ int main(int argc, char *argv[])
 		return 1;
 	munmap(mem, size);
 
-	if (!mountpoint) {
+	if (!heap_path) {
 		printf("Done. Use mount -t daxfs -o phys=0x%llx,size=%llu,export=%s none /mnt\n",
 		       phys, (unsigned long long)size, src_dir);
 		return 0;
 	}
-	if (mount_region(dmabuf_fd, phys, size, src_dir, mountpoint) < 0)
+	if (mount_dmabuf(dmabuf_fd, src_dir, mountpoint) < 0)
 		return 1;
 	printf("Done. Mounted daxfs on %s\n", mountpoint);
 	return 0;
