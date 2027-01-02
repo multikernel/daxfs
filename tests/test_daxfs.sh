@@ -358,6 +358,20 @@ t_small_cache() {
         "$SCRIPT_DIR/test_mmap" "$MNT" large.bin
 }
 
+# Pages that are evicted although there is room elsewhere are read again and again
+t_default_size() {
+    local src="$TEST_DIR/many" pages valid
+
+    mkdir -p "$src" && dd if=/dev/zero of="$src/big" bs=1M count=64 status=none &&
+        head -c $((4000 * PAGE_SIZE)) /dev/zero | split -a 4 -b "$PAGE_SIZE" - "$src/small." &&
+        mount_region "$src" && cat "$MNT"/* > /dev/null || return 1
+    pages=$(($(cat "$src"/* | wc -c) / PAGE_SIZE))
+    valid=$("$DAXFS_INSPECT" status -m "$MNT" | awk '$1 == "valid" { print $2 }')
+    unmount_all && rm -rf "$src"
+    echo "$valid of $pages pages are cached"
+    [ "$valid" -ge $((pages * 995 / 1000)) ]
+}
+
 t_remount() {
     echo kept > "$MNT/kept" && unmount_all || return 1
     [ ! -e "$SRC/.daxfs" ] || { echo ".daxfs was left behind"; return 1; }
@@ -533,6 +547,7 @@ main() {
 
     make_source
     check "Files larger than the cache" t_small_cache
+    check "The default region has room for all files" t_default_size
     check "Unmount and create the region again" t_remount
     check "mkdaxfs copes with odd directories" t_mkdaxfs
     check "A file is found after a million names came and went" t_large_dir
