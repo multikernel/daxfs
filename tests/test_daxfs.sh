@@ -207,6 +207,28 @@ t_atomic_replace() {
     done
 }
 
+# A flush that runs meanwhile must not give the name to a file without its end
+t_replace_during_flush() {
+    local i syncer writer seen ret=0
+
+    echo "begin end" > "$MNT/conf" && sync -f "$MNT" || return 1
+    while :; do sync -f "$MNT"; done &
+    syncer=$!
+    for i in $(seq 2000); do
+        printf "begin " > "$MNT/conf.tmp" && echo end >> "$MNT/conf.tmp" &&
+            mv "$MNT/conf.tmp" "$MNT/conf" || exit 1
+    done &
+    writer=$!
+    while kill -0 $writer 2>/dev/null; do
+        seen=$(< "$SRC/conf")
+        same "$seen" "begin end" || { ret=1; break; }
+    done
+    wait $writer || ret=1
+    kill $syncer
+    wait $syncer 2>/dev/null
+    [ $ret = 0 ] && host_matches
+}
+
 t_unlinked_open() {
     echo before > "$MNT/open" && sync -f "$MNT" && exec 3<> "$MNT/open" &&
         rm "$MNT/open" && sync -f "$MNT" || return 1
@@ -497,6 +519,8 @@ main() {
     check "Names are used again for something else" t_names_reused
     check "Files swap their names" t_swap_names
     check "Replacing a file reaches the host in one step" t_atomic_replace
+    check "A file is complete when it replaces another on the host" \
+        t_replace_during_flush
     check "A deleted file works until it is closed" t_unlinked_open
     check "Hard links that came with the directory" t_hard_links
     check "mv copies a directory" t_move_directory

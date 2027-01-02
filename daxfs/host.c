@@ -900,6 +900,7 @@ struct dirty_page {
 struct dirty_inode {
 	struct daxfs_inode_entry *entry;
 	u64 change;
+	u64 name;	/* Where it was before the dirty pages were collected */
 	int err;
 };
 
@@ -998,15 +999,20 @@ static int flush_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
 	return ret;
 }
 
-/* Move a file whose data is on disk to where its name says */
-static int place_file(struct daxfs_info *info, struct daxfs_inode_entry *entry)
+/*
+ * Move a file whose data is on disk to the name it had when the flush began. If
+ * it was renamed since then, it may also have been written to, and this data is
+ * not on disk yet. Returns -EAGAIN if it has to wait for the next flush.
+ */
+static int place_file(struct daxfs_info *info, struct dirty_inode *dirty)
 {
 	struct daxfs_host *host = info->host;
-	u64 from = daxfs_load64(&entry->host_name);
-	u64 to = daxfs_load64(&entry->name);
+	struct daxfs_inode_entry *entry = dirty->entry;
+	u64 from = daxfs_load64(&entry->host_name), to = dirty->name;
 	struct daxfs_inode_entry *parent, *over = NULL;
 	struct daxfs_dirent_entry *de, *old;
 	char *from_path, *to_path;
+	u64 child;
 	int ret;
 
 	if (!daxfs_load32(&entry->nlink) || !to || from == to ||
@@ -1015,13 +1021,16 @@ static int place_file(struct daxfs_info *info, struct daxfs_inode_entry *entry)
 	de = daxfs_tree_dirent_ref(info, to);
 	if (!de)
 		return -EIO;
-	/* Renamed again in the meantime, which the next flush takes care of */
-	if (daxfs_load64(&de->child) != daxfs_entry_child(entry))
-		return 0;
+	/* The name may belong to another file by now */
+	child = daxfs_load64(&de->child);
+	if (child && child != daxfs_entry_child(entry))
+		return -EAGAIN;
 
 	parent = daxfs_tree_inode(info, le64_to_cpu(de->parent_ino));
 	if (!parent)
 		return -EIO;
+	if (!daxfs_load32(&parent->nlink))
+		return -EAGAIN;
 	ret = ensure_dir(info, parent);
 	if (ret)
 		return ret;
@@ -1120,14 +1129,16 @@ static int collect_dirty(struct daxfs_info *info, struct flush *f)
 		if (ret)
 			return ret;
 		f->inodes[f->inode_count++] = (struct dirty_inode) {
-			.entry = entry, .change = change };
+			.entry = entry, .change = change,
+			.name = daxfs_observe64(&entry->name) };
 	}
 	sort(f->inodes, f->inode_count, sizeof(*f->inodes), cmp_inodes, NULL);
 
 	/*
 	 * Pages go last. A write sets change before it lets go of its pages, so
-	 * the pages of all inodes above are found, and no file gets its name on
-	 * the host without its data.
+	 * the pages of all inodes above are found. So is all that was written
+	 * before a file got the name above, and no file gets its name on the
+	 * host without its data.
 	 */
 	for (slot = 0; slot < daxfs_slot_count(info); slot++) {
 		struct daxfs_slot *s = daxfs_cache_slot(info, slot);
@@ -1406,8 +1417,9 @@ static void flush_all(struct daxfs_info *info)
 		if (dirty->err || S_ISDIR(daxfs_load32(&dirty->entry->mode)) ||
 		    !daxfs_load64(&dirty->entry->host_name))
 			continue;
-		dirty->err = place_file(info, dirty->entry);
-		note_error(info, &f, dirty->entry, dirty->err);
+		dirty->err = place_file(info, dirty);
+		if (dirty->err != -EAGAIN)
+			note_error(info, &f, dirty->entry, dirty->err);
 	}
 	flush_deleted(info, &f);
 	flush_dirs(info, &f);
