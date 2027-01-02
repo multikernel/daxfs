@@ -126,7 +126,6 @@ static bool fill_requested(struct daxfs_info *info, char *buf)
 {
 	u64 i, words = DIV_ROUND_UP(daxfs_slot_count(info), 64);
 	bool found = false;
-	int idx;
 
 	for (i = 0; i < words; i++) {
 		u64 bits;
@@ -135,9 +134,7 @@ static bool fill_requested(struct daxfs_info *info, char *buf)
 			continue;
 		bits = daxfs_change64(&info->fill[i], ~0ULL, 0);
 		while (bits) {
-			idx = srcu_read_lock(&info->srcu);
 			fill_slot(info, i * 64 + __ffs64(bits), buf);
-			srcu_read_unlock(&info->srcu, idx);
 			bits &= bits - 1;
 		}
 		found = true;

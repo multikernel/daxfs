@@ -17,7 +17,6 @@
 #include "daxfs.h"
 
 #define HOUSEKEEPING_INTERVAL	(5 * HZ)
-#define EPOCH_INTERVAL		HZ
 #define BEAT_TIMEOUT		(30 * HZ)
 #define KTHREAD_LOCK_TIMEOUT	(10 * HZ)
 #define SHUTDOWN_TIMEOUT	(2 * HZ)
@@ -196,11 +195,8 @@ static void recover_participant(struct daxfs_info *info, u64 id)
 	u64 bit = BIT_ULL(DAXFS_ID_IDX(id));
 	u64 ino = 0;
 	struct daxfs_inode_entry *entry;
-	int idx;
 
 	daxfs_cache_recover(info, id);
-	idx = srcu_read_lock(&info->srcu);
-
 	while ((entry = daxfs_tree_next_inode(info, &ino))) {
 		if (daxfs_load64(&entry->lock) == id)
 			recover_locked_inode(info, entry);
@@ -209,7 +205,6 @@ static void recover_participant(struct daxfs_info *info, u64 id)
 		if (daxfs_load64(&entry->users) & bit)
 			daxfs_change64(&entry->users, bit, 0);
 	}
-	srcu_read_unlock(&info->srcu, idx);
 
 	daxfs_cas64(&info->super->storage, id, 0);
 	daxfs_publish64(&id_entry(info, id)->id, 0);
@@ -255,49 +250,6 @@ int daxfs_declare_dead(struct daxfs_info *info, u64 id)
  * Joining and leaving
  * ============================================================================
  */
-
-/* Can no lookup of any participant see the names that are retired? */
-bool daxfs_names_unseen(struct daxfs_info *info)
-{
-	u64 epoch = daxfs_load64(&info->super->name_epoch);
-	u32 i;
-
-	for (i = 0; i < info->participant_count; i++) {
-		struct daxfs_participant *p = &info->super->participants[i];
-
-		/* One that joins after this looks at a tree without them */
-		if (daxfs_observe64(&p->id) &&
-		    daxfs_observe64(&p->epoch) < epoch)
-			return false;
-	}
-	return true;
-}
-
-/*
- * Report when the lookups that were there at the start of an epoch are over.
- * Does not wait for them, as readdir() can take long to copy to user memory.
- */
-static void epoch_work(struct work_struct *work)
-{
-	struct daxfs_info *info = container_of(to_delayed_work(work),
-					       struct daxfs_info, epoch_work);
-	struct daxfs_participant *p = &info->super->participants[info->idx];
-	u64 epoch = daxfs_observe64(&info->super->name_epoch);
-
-	if (daxfs_fenced(info))
-		return;
-	if (info->epoch_wait &&
-	    poll_state_synchronize_srcu(&info->srcu, info->srcu_cookie)) {
-		daxfs_publish64(&p->epoch, info->epoch_wait);
-		info->epoch_wait = 0;
-	}
-	if (!info->epoch_wait && daxfs_load64(&p->epoch) != epoch) {
-		info->srcu_cookie = start_poll_synchronize_srcu(&info->srcu);
-		info->epoch_wait = epoch;
-	}
-	schedule_delayed_work(&info->epoch_work,
-			      info->epoch_wait ? HZ / 20 : EPOCH_INTERVAL);
-}
 
 static void housekeeping(struct work_struct *work)
 {
@@ -379,13 +331,9 @@ int daxfs_join(struct daxfs_info *info, bool recover)
 	}
 	info->idx = idx;
 	info->id = DAXFS_ID_MAKE(count, idx);
-	daxfs_publish64(&info->super->participants[idx].epoch,
-			daxfs_observe64(&info->super->name_epoch));
 
 	INIT_DELAYED_WORK(&info->housekeeping, housekeeping);
-	INIT_DELAYED_WORK(&info->epoch_work, epoch_work);
 	schedule_delayed_work(&info->housekeeping, 0);
-	schedule_delayed_work(&info->epoch_work, EPOCH_INTERVAL);
 	return 0;
 }
 
@@ -393,7 +341,6 @@ int daxfs_join(struct daxfs_info *info, bool recover)
 void daxfs_leave(struct daxfs_info *info)
 {
 	cancel_delayed_work_sync(&info->housekeeping);
-	cancel_delayed_work_sync(&info->epoch_work);
 	daxfs_cas64(&info->super->participants[info->idx].id, info->id, 0);
 }
 
@@ -403,18 +350,15 @@ static bool shutdown_busy(struct daxfs_info *info)
 	u64 ino = 0;
 	struct daxfs_inode_entry *entry;
 	bool busy;
-	int idx;
 
 	if (daxfs_load64(&info->super->recover_lock) == info->id ||
 	    daxfs_cache_busy(info))
 		return true;
 
-	idx = srcu_read_lock(&info->srcu);
 	do {
 		entry = daxfs_tree_next_inode(info, &ino);
 		busy = entry && daxfs_load64(&entry->lock) == info->id;
 	} while (entry && !busy);
-	srcu_read_unlock(&info->srcu, idx);
 	return busy;
 }
 
@@ -428,7 +372,6 @@ void daxfs_shutdown(struct daxfs_info *info)
 	unsigned long timeout = jiffies + SHUTDOWN_TIMEOUT;
 
 	cancel_delayed_work_sync(&info->housekeeping);
-	cancel_delayed_work_sync(&info->epoch_work);
 
 	WRITE_ONCE(info->stopping, true);
 	smp_mb();

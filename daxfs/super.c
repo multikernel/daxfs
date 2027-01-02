@@ -137,11 +137,6 @@ static int daxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	info = kzalloc(sizeof(*info), GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
-	ret = init_srcu_struct(&info->srcu);
-	if (ret) {
-		kfree(info);
-		return ret;
-	}
 	sb->s_fs_info = info;
 	info->sb = sb;
 	init_waitqueue_head(&info->fill_wait);
@@ -276,8 +271,6 @@ static void daxfs_kill_sb(struct super_block *sb)
 		daxfs_leave(info);
 	/* A path walk in RCU mode may still be in d_revalidate() */
 	synchronize_rcu();
-	synchronize_srcu(&info->srcu);
-	cleanup_srcu_struct(&info->srcu);
 	daxfs_mem_exit(info);
 	kfree(info);
 }

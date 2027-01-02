@@ -63,7 +63,8 @@ static void hash_insert(struct daxfs_info *info, u64 hash,
 
 /*
  * Only the flush thread removes, and others only insert at the head, so what
- * is behind the head stays as it is. Lookups that are at @de can go on.
+ * is behind the head stays as it is. Lookups that are at @de can go on, until it
+ * is used again.
  */
 static void hash_remove(struct daxfs_info *info, u64 hash,
 			struct daxfs_dirent_entry *de)
@@ -106,9 +107,8 @@ static bool dirent_matches(const struct daxfs_dirent_entry *de, u64 dir,
 	       !memcmp(de->name, name, len);
 }
 
-/* Look up a name, deleted or not */
-struct daxfs_dirent_entry *daxfs_tree_lookup(struct daxfs_info *info, u64 dir,
-					     const char *name, u32 len)
+static struct daxfs_dirent_entry *find_name(struct daxfs_info *info, u64 dir,
+					    const char *name, u32 len)
 {
 	u64 nr = daxfs_observe64(hash_head(info, daxfs_name_hash(dir, name, len)));
 	u64 limit = info->max_names;	/* Ends a corrupt chain that is a circle */
@@ -125,6 +125,22 @@ struct daxfs_dirent_entry *daxfs_tree_lookup(struct daxfs_info *info, u64 dir,
 		nr = daxfs_observe64(&de->next);
 	}
 	return NULL;
+}
+
+/* Look up a name, deleted or not. Returns what it points at in @child. */
+struct daxfs_dirent_entry *daxfs_tree_lookup(struct daxfs_info *info, u64 dir,
+					     const char *name, u32 len,
+					     u64 *child)
+{
+	struct daxfs_dirent_entry *de;
+	u64 epoch;
+
+	do {
+		epoch = daxfs_names_begin(info);
+		de = find_name(info, dir, name, len);
+		*child = de ? daxfs_observe64(&de->child) : DAXFS_CHILD_NONE;
+	} while (unlikely(daxfs_names_reused(info, epoch)));
+	return de;
 }
 
 /* Put number @nr on a stack, where @link of its entry leads to the next one */
@@ -220,7 +236,7 @@ static int dir_insert(struct daxfs_info *info, struct daxfs_inode_entry *dir,
 /*
  * Look up a name in @dir, which must be locked. A name that is not there gets
  * an entry without a child. Returns -EAGAIN if there is no room, which
- * daxfs_wait_reclaim() may change.
+ * daxfs_reclaim() may change.
  */
 struct daxfs_dirent_entry *daxfs_tree_get_name(struct daxfs_info *info,
 					       struct daxfs_inode_entry *dir,
@@ -228,9 +244,10 @@ struct daxfs_dirent_entry *daxfs_tree_get_name(struct daxfs_info *info,
 {
 	u64 dir_ino = le64_to_cpu(dir->ino);
 	struct daxfs_dirent_entry *de;
+	u64 child;
 	int ret;
 
-	de = daxfs_tree_lookup(info, dir_ino, name->name, name->len);
+	de = daxfs_tree_lookup(info, dir_ino, name->name, name->len, &child);
 	if (de)
 		return de;
 
@@ -430,25 +447,41 @@ bool daxfs_tree_dir_empty(struct daxfs_info *info,
 int daxfs_tree_iterate(struct daxfs_info *info, struct daxfs_inode_entry *dir,
 		       struct dir_context *ctx)
 {
-	u64 ref = daxfs_observe64(&dir->children);
-	u64 after = ctx->pos > 2 ? ctx->pos - 2 : U64_MAX;
+	char name[DAXFS_NAME_MAX + 1];
+	u64 epoch, after, ref;
+
+restart:
+	epoch = daxfs_names_begin(info);
+	after = ctx->pos > 2 ? ctx->pos - 2 : U64_MAX;
+	ref = daxfs_observe64(&dir->children);
 
 	while (ref) {
-		struct daxfs_dirent_entry *de = daxfs_tree_name(info, ref);
-		u64 child;
+		struct daxfs_dirent_entry *de = name_at(info, ref);
+		u64 child = 0, next = 0;
+		u32 len = 0;
 
-		if (!de)
+		/* A copy, as dir_emit() can wait for user memory */
+		if (de) {
+			child = daxfs_observe64(&de->child);
+			next = next_in_dir(de, ref);
+			len = daxfs_load32(&de->name_len);
+			memcpy(name, de->name, sizeof(name));
+		}
+		if (daxfs_names_reused(info, epoch))
+			goto restart;
+		if (!name_valid(name, len)) {
+			pr_err_ratelimited("daxfs: bad name %llu\n", ref);
 			return -EIO;
-		child = daxfs_load64(&de->child);
+		}
+
 		if (ref < after) {
 			if (child &&
-			    !dir_emit(ctx, de->name, le32_to_cpu(de->name_len),
-				      DAXFS_CHILD_INO(child),
+			    !dir_emit(ctx, name, len, DAXFS_CHILD_INO(child),
 				      fs_umode_to_dtype(DAXFS_CHILD_MODE(child))))
 				return 0;
 			ctx->pos = 2 + ref;
 		}
-		ref = next_in_dir(de, ref);
+		ref = next;
 	}
 	return 0;
 }
@@ -581,18 +614,10 @@ static void free_retired(struct daxfs_info *info)
 
 void daxfs_tree_reclaim_names(struct daxfs_info *info)
 {
-	__le64 *head = &info->super->retired, *tail = head, *end;
-	u64 ino = 0;
+	__le64 *head = &info->super->retired, *tail = head;
 	struct daxfs_inode_entry *entry;
 	struct daxfs_dirent_entry *de;
-	u64 ref;
-
-	if (daxfs_load64(head)) {
-		/* More names now would make the ones there wait for longer */
-		if (!daxfs_names_unseen(info))
-			return;
-		free_retired(info);
-	}
+	u64 ino = 0, ref;
 
 	while ((ref = daxfs_load64(tail))) {
 		de = daxfs_tree_name(info, ref);
@@ -600,10 +625,13 @@ void daxfs_tree_reclaim_names(struct daxfs_info *info)
 			return;
 		tail = &de->next_free;
 	}
-	end = tail;
 	while ((entry = daxfs_tree_next_inode(info, &ino)))
 		if (dir_has_deleted(info, entry))
 			tail = retire_names(info, entry, tail);
-	if (tail != end)
-		daxfs_add64(&info->super->name_epoch, 1);
+	if (!daxfs_load64(head))
+		return;
+
+	/* Lookups that are at one of them notice, see daxfs_names_reused() */
+	daxfs_add64(&info->super->name_epoch, 1);
+	free_retired(info);
 }
