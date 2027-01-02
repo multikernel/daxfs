@@ -128,6 +128,12 @@ static struct file *open_parent(struct daxfs_host *host, char **path)
 	return dir;
 }
 
+static u64 dentry_ino(struct daxfs_host *host, struct dentry *dentry)
+{
+	return host_ino(&(struct path) { .mnt = host->root.mnt,
+					 .dentry = dentry });
+}
+
 /* Inode number of what is at @path, 0 if there is nothing */
 u64 host_ino_at(struct daxfs_host *host, char *path)
 {
@@ -142,12 +148,51 @@ u64 host_ino_at(struct daxfs_host *host, char *path)
 	inode_unlock(file_inode(dir));
 	if (!IS_ERR(dentry)) {
 		if (d_really_is_positive(dentry))
-			ino = host_ino(&(struct path) {
-				.mnt = host->root.mnt, .dentry = dentry });
+			ino = dentry_ino(host, dentry);
 		dput(dentry);
 	}
 	fput(dir);
 	return ino;
+}
+
+/* A name in a directory that is locked to change it */
+struct host_change {
+	struct file *dir;
+	const char *name;
+	struct dentry *dentry;
+};
+
+static void end_change(struct daxfs_host *host, struct host_change *c)
+{
+	if (!IS_ERR(c->dentry))
+		dput(c->dentry);
+	inode_unlock(file_inode(c->dir));
+	mnt_drop_write(host->root.mnt);
+	fput(c->dir);
+}
+
+/* Look up @path to change what is there. Call end_change() if this succeeds. */
+static int begin_change(struct daxfs_host *host, char *path,
+			struct host_change *c)
+{
+	int ret;
+
+	c->dir = open_parent(host, &path);
+	if (IS_ERR(c->dir))
+		return PTR_ERR(c->dir);
+	ret = mnt_want_write(host->root.mnt);
+	if (ret) {
+		fput(c->dir);
+		return ret;
+	}
+
+	inode_lock_nested(file_inode(c->dir), I_MUTEX_PARENT);
+	c->name = path;
+	c->dentry = host_lookup(c->dir->f_path.dentry, path);
+	ret = PTR_ERR_OR_ZERO(c->dentry);
+	if (ret)
+		end_change(host, c);
+	return ret;
 }
 
 /* Create a directory or a symlink. Returns its inode number in @ino. */
@@ -155,79 +200,55 @@ int host_make(struct daxfs_host *host, char *path, const char *target,
 	      u64 *ino)
 {
 	struct mnt_idmap *idmap = mnt_idmap(host->root.mnt);
-	struct file *dir = open_parent(host, &path);
-	struct dentry *dentry;
+	struct host_change c;
 	int ret;
 
-	if (IS_ERR(dir))
-		return PTR_ERR(dir);
-	ret = mnt_want_write(host->root.mnt);
+	ret = begin_change(host, path, &c);
 	if (ret)
-		goto out;
+		return ret;
 
-	inode_lock_nested(file_inode(dir), I_MUTEX_PARENT);
-	dentry = host_lookup(dir->f_path.dentry, path);
-	if (IS_ERR(dentry)) {
-		ret = PTR_ERR(dentry);
-	} else if (d_really_is_positive(dentry)) {
+	if (d_really_is_positive(c.dentry)) {
 		/* Made by a kernel that died before it could record it */
-		ret = target ? d_is_symlink(dentry) : d_is_dir(dentry);
+		ret = target ? d_is_symlink(c.dentry) : d_is_dir(c.dentry);
 		ret = ret ? 0 : -EEXIST;
-		dput(dentry);
 	} else if (target) {
-		ret = host_vfs_symlink(idmap, file_inode(dir), dentry, target);
-		dput(dentry);
+		ret = host_vfs_symlink(idmap, file_inode(c.dir), c.dentry,
+				       target);
 	} else {
-		ret = host_vfs_mkdir(idmap, file_inode(dir), dentry, 0700);
+		ret = host_vfs_mkdir(idmap, file_inode(c.dir), dget(c.dentry),
+				     0700);
 	}
 
 	if (!ret && ino) {
-		dentry = host_lookup(dir->f_path.dentry, path);
-		ret = PTR_ERR_OR_ZERO(dentry);
+		/* The one from before need not be what was made */
+		dput(c.dentry);
+		c.dentry = host_lookup(c.dir->f_path.dentry, c.name);
+		ret = PTR_ERR_OR_ZERO(c.dentry);
 		if (!ret) {
-			*ino = host_ino(&(struct path) {
-				.mnt = host->root.mnt, .dentry = dentry });
-			dput(dentry);
+			*ino = dentry_ino(host, c.dentry);
 			ret = *ino ? 0 : -EIO;
 		}
 	}
-	inode_unlock(file_inode(dir));
-	mnt_drop_write(host->root.mnt);
-out:
-	fput(dir);
+	end_change(host, &c);
 	return ret;
 }
 
 int host_remove(struct daxfs_host *host, char *path)
 {
 	struct mnt_idmap *idmap = mnt_idmap(host->root.mnt);
-	struct file *dir = open_parent(host, &path);
-	struct dentry *dentry;
+	struct host_change c;
 	int ret;
 
-	if (IS_ERR(dir))
-		return PTR_ERR(dir);
-	ret = mnt_want_write(host->root.mnt);
+	ret = begin_change(host, path, &c);
 	if (ret)
-		goto out;
-
-	inode_lock_nested(file_inode(dir), I_MUTEX_PARENT);
-	dentry = host_lookup(dir->f_path.dentry, path);
-	if (IS_ERR(dentry)) {
-		ret = PTR_ERR(dentry);
-	} else {
-		if (d_really_is_negative(dentry))
-			ret = -ENOENT;
-		else if (d_is_dir(dentry))
-			ret = host_vfs_rmdir(idmap, file_inode(dir), dentry);
-		else
-			ret = vfs_unlink(idmap, file_inode(dir), dentry, NULL);
-		dput(dentry);
-	}
-	inode_unlock(file_inode(dir));
-	mnt_drop_write(host->root.mnt);
-out:
-	fput(dir);
+		return ret;
+	if (d_really_is_negative(c.dentry))
+		ret = -ENOENT;
+	else if (d_is_dir(c.dentry))
+		ret = host_vfs_rmdir(idmap, file_inode(c.dir), c.dentry);
+	else
+		ret = vfs_unlink(idmap, file_inode(c.dir), c.dentry, NULL);
+	end_change(host, &c);
 	return ret;
 }
 
@@ -305,35 +326,18 @@ out_dirs:
 /* Give @file another name. It is fine if it has that name already. */
 int host_link(struct daxfs_host *host, struct file *file, char *path)
 {
-	struct file *dir = open_parent(host, &path);
-	struct dentry *dentry;
+	struct host_change c;
 	int ret;
 
-	if (IS_ERR(dir))
-		return PTR_ERR(dir);
-	ret = mnt_want_write(host->root.mnt);
+	ret = begin_change(host, path, &c);
 	if (ret)
-		goto out;
-
-	inode_lock_nested(file_inode(dir), I_MUTEX_PARENT);
-	dentry = host_lookup(dir->f_path.dentry, path);
-	if (IS_ERR(dentry)) {
-		ret = PTR_ERR(dentry);
-	} else {
-		if (d_really_is_negative(dentry))
-			ret = vfs_link(file->f_path.dentry,
-				       mnt_idmap(host->root.mnt),
-				       file_inode(dir), dentry, NULL);
-		else if (host_ino(&(struct path) { .mnt = host->root.mnt,
-						   .dentry = dentry }) !=
-			 host_ino(&file->f_path))
-			ret = -EEXIST;
-		dput(dentry);
-	}
-	inode_unlock(file_inode(dir));
-	mnt_drop_write(host->root.mnt);
-out:
-	fput(dir);
+		return ret;
+	if (d_really_is_negative(c.dentry))
+		ret = vfs_link(file->f_path.dentry, mnt_idmap(host->root.mnt),
+			       file_inode(c.dir), c.dentry, NULL);
+	else if (dentry_ino(host, c.dentry) != host_ino(&file->f_path))
+		ret = -EEXIST;
+	end_change(host, &c);
 	return ret;
 }
 
