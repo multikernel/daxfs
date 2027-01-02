@@ -599,39 +599,78 @@ static struct dirty_inode *find_dirty(struct flush *f,
 		       cmp_inodes);
 }
 
-/* Rename the host file of @entry to @to, in place of @over if there is one */
+/*
+ * The host file of @entry is at @to now, and what was there is gone. This can be
+ * done again if it was interrupted at any point.
+ */
+static void record_move(struct daxfs_info *info,
+			struct daxfs_inode_entry *entry,
+			struct daxfs_dirent_entry *to)
+{
+	u64 from = daxfs_load64(&entry->host_name);
+	u64 ref = daxfs_pool_ref(info, to);
+	struct daxfs_inode_entry *over = NULL;
+	struct daxfs_dirent_entry *old;
+
+	note_dir(info, from);
+	note_dir(info, ref);
+
+	if (to->host && to->host != entry->ino)
+		over = daxfs_tree_inode(info, le64_to_cpu(to->host));
+	if (over && daxfs_load64(&over->host_name) == ref)
+		daxfs_publish64(&over->host_name, DAXFS_HOST_NONE);
+	daxfs_publish64(&to->host, le64_to_cpu(entry->ino));
+	old = from & 1 ? daxfs_tree_dirent_ref(info, from) : NULL;
+	if (old && old != to && old->host == entry->ino)
+		daxfs_publish64(&old->host, 0);
+	daxfs_publish64(&entry->host_name, ref);
+}
+
+/* Rename the host file of @entry to @to, in place of what is there */
 static int move_file(struct daxfs_info *info, struct daxfs_inode_entry *entry,
-		     struct daxfs_dirent_entry *to,
-		     struct daxfs_inode_entry *over)
+		     struct daxfs_dirent_entry *to)
 {
 	struct daxfs_host *host = info->host;
+	struct daxfs_super *super = info->super;
 	u64 from = daxfs_load64(&entry->host_name);
 	u64 ref = daxfs_pool_ref(info, to);
 	char *from_path = host_path(info, entry, from, host->path);
 	char *to_path = host_path(info, entry, ref, host->path2);
-	struct daxfs_dirent_entry *old;
 	int ret;
 
 	if (IS_ERR(from_path) || IS_ERR(to_path))
 		return IS_ERR(from_path) ? PTR_ERR(from_path) :
 					   PTR_ERR(to_path);
+	daxfs_store64(&super->move_to, ref);
+	daxfs_publish64(&super->move_ino, le64_to_cpu(entry->ino));
+	smp_mb();
 	ret = host_rename(host, from_path, to_path);
-	/* Done by a kernel that died before it could record it */
-	if (ret == -ENOENT && host_file_at(info, entry, ref, host->path2))
-		ret = 0;
-	if (ret)
-		return ret;
-	note_dir(info, from);
-	note_dir(info, ref);
+	if (!ret)
+		record_move(info, entry, to);
+	daxfs_publish64(&super->move_ino, 0);
+	return ret;
+}
 
-	daxfs_publish64(&entry->host_name, ref);
-	daxfs_publish64(&to->host, le64_to_cpu(entry->ino));
-	old = from & 1 ? daxfs_tree_dirent_ref(info, from) : NULL;
-	if (old && old->host == entry->ino)
-		daxfs_publish64(&old->host, 0);
-	if (over && daxfs_load64(&over->host_name) == ref)
-		daxfs_publish64(&over->host_name, DAXFS_HOST_NONE);
-	return 0;
+/*
+ * If the last kernel that did the disk I/O died while it moved a file, find out
+ * if the file has moved. This has to come before the first flush, as the file
+ * may have another name by now, and the flush would not look for it at @move_to.
+ */
+static void finish_move(struct daxfs_info *info)
+{
+	struct daxfs_super *super = info->super;
+	u64 ino = daxfs_observe64(&super->move_ino);
+	u64 ref = daxfs_load64(&super->move_to);
+	struct daxfs_inode_entry *entry;
+	struct daxfs_dirent_entry *to;
+
+	if (!ino)
+		return;
+	entry = daxfs_tree_inode(info, ino);
+	to = daxfs_tree_dirent_ref(info, ref);
+	if (entry && to && host_file_at(info, entry, ref, info->host->path))
+		record_move(info, entry, to);
+	daxfs_publish64(&super->move_ino, 0);
 }
 
 /* Is the host path @here all that a file has, until the next flush? */
@@ -655,7 +694,7 @@ static bool stays_at(struct flush *f, struct daxfs_inode_entry *entry, u64 here)
 static int place_file(struct daxfs_info *info, struct flush *f,
 		      struct dirty_inode *dirty)
 {
-	struct daxfs_inode_entry *entry = dirty->entry, *parent, *over = NULL;
+	struct daxfs_inode_entry *entry = dirty->entry, *parent, *over;
 	struct daxfs_dirent_entry *de;
 	u64 to = dirty->name, child;
 	int ret;
@@ -692,7 +731,7 @@ static int place_file(struct daxfs_info *info, struct flush *f,
 		if (ret)
 			return ret;
 	}
-	return move_file(info, entry, de, over);
+	return move_file(info, entry, de);
 }
 
 /*
@@ -1244,6 +1283,7 @@ int daxfs_host_start(struct daxfs_info *info, const char *path)
 		pr_err("daxfs: cannot create '%s/%s': %d\n", path, stage, ret);
 		goto fail_lease;
 	}
+	finish_move(info);
 	store_host_space(info);
 	/* The last one may have died between retiring names and this */
 	daxfs_add64(&info->super->name_epoch, 1);
