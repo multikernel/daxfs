@@ -587,6 +587,8 @@ t_crash_in_flush() {
         sync -f "$disk" && mount_region "$disk/src" -s 32M -i 4000 &&
         sync -f "$MNT" && exec 3< "$MNT/replaced" || return 1
 
+    # Reading from the host can wait for the flush, which will be stopped
+    find "$MNT" -type f -exec cat {} + > /dev/null
     echo 1 > "$FLUSH_STEPS"
     (cd "$MNT" && change_everything) || ret=1
     sync -f "$MNT" &

@@ -54,6 +54,19 @@ static bool on_host(struct daxfs_inode_entry *entry)
 	return entry->host_ino && le64_to_cpu(entry->ino) != DAXFS_ROOT_INO;
 }
 
+/* Is the host file of @entry at @where? */
+static bool host_file_at(struct daxfs_info *info,
+			 struct daxfs_inode_entry *entry, u64 where, char *buf)
+{
+	char *path = host_path(info, entry, where, buf);
+	bool dir;
+
+	return !IS_ERR(path) && entry->host_ino &&
+	       host_ino_at(info->host, path, &dir) ==
+			le64_to_cpu(entry->host_ino) &&
+	       dir == S_ISDIR(daxfs_load32(&entry->mode));
+}
+
 static int collect_files(struct daxfs_info *info, struct host_files *all)
 {
 	u64 ino = 0;
