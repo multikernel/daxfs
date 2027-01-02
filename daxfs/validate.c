@@ -81,12 +81,12 @@ int daxfs_validate_super(struct daxfs_info *info)
 		return -EINVAL;
 	info->inodes = next_array(info, "inodes", super->inode_offset,
 				  (u64)info->max_inodes * sizeof(*info->inodes),
-				  8, &end);
+				  DAXFS_CACHE_LINE, &end);
 	if (!info->inodes)
 		return -EINVAL;
 	info->names = next_array(info, "names", super->name_offset,
-				 (u64)info->max_names * sizeof(*info->names), 8,
-				 &end);
+				 (u64)info->max_names * sizeof(*info->names),
+				 DAXFS_CACHE_LINE, &end);
 	if (!info->names)
 		return -EINVAL;
 	info->links = next_array(info, "symlink targets", super->link_offset,

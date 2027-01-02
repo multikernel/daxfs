@@ -96,7 +96,9 @@ Files without a name of their own are kept in `.daxfs` in the host directory: ne
 A region has a fixed layout, defined in `include/daxfs_format.h`:
 
 ```
-[superblock][hash table of names][inodes][names][symlink targets][page cache]
+Superblock
+Tree:        hash table of names | inodes | names | symlink targets
+Page cache:  sets of slots | pins | fill bitmap | data
 ```
 
 **Tree.** Inodes and names are two arrays, and a hash table leads to the names. Lookups take no locks. A name is a single word that holds the inode it points to, so it changes in one step. Operations that change something lock the inodes involved, always in the same order.

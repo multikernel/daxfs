@@ -368,8 +368,9 @@ static int calculate_layout(struct layout *l, uint64_t room, uint64_t size)
 	l->inodes = room;
 	l->buckets = buckets;
 	l->bucket_offset = sizeof(struct daxfs_super);
-	l->inode_offset = l->bucket_offset +
-			  buckets * sizeof(struct daxfs_bucket);
+	l->inode_offset = ALIGN(l->bucket_offset +
+				buckets * sizeof(struct daxfs_bucket),
+				DAXFS_CACHE_LINE);
 	l->name_offset = l->inode_offset +
 			 room * sizeof(struct daxfs_inode_entry);
 	l->link_offset = l->name_offset +
