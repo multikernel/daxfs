@@ -70,7 +70,7 @@ To reboot or to start over, unmount everything, which writes back all changes, a
 | `export=DIR` | Do the disk I/O. One mount has to, in the kernel that has the directory |
 | `recover` | Everyone who had the region mounted is gone, for example after a reboot that left the memory intact |
 
-If the mount that does the disk I/O goes away, the others keep working on what is in memory. `fsync()` fails, and reading a page that is not cached waits. Any mount that can reach the directory takes over with `mount -o remount,export=DIR /mnt`.
+If the mount that does the disk I/O goes away, the others keep working on what is in memory. `fsync()` fails, and reading a page that is not cached waits. Any mount that can reach the directory takes over with `mount -o remount,export=DIR /mnt`. If the last one has crashed, this first looks at every file in the directory, as some changes to it may not have reached the disk.
 
 ### When a Kernel Shuts Down
 

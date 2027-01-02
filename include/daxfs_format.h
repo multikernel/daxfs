@@ -82,9 +82,8 @@ struct daxfs_super {
 	__le64 host_bavail;
 	__le64 retired;			/* List of names that lookups may still see */
 	__le64 name_epoch;		/* Counts up after names were retired */
-	__le64 move_ino;		/* Its host file is being renamed, 0 if none */
-	__le64 move_to;			/* Reference to the name that it gets */
-	__u8   reserved2[1776];
+	__le64 host_unclean;		/* Not 0 until the disk I/O ends cleanly */
+	__u8   reserved2[1784];
 
 	struct daxfs_participant participants[64];
 };
@@ -182,6 +181,7 @@ static inline __u64 daxfs_dirent_key(__u64 parent_ino, const char *name,
 /* Inode flags */
 #define DAXFS_INODE_HARDLINK	(1 << 0)	/* Came with several names */
 #define DAXFS_INODE_FREE	(1 << 1)	/* On the free_inode stack */
+#define DAXFS_INODE_NEW		(1 << 2)	/* Host file may not be on disk yet */
 
 struct daxfs_inode_entry {
 	__le32 type;		/* DAXFS_KEY_INODE */

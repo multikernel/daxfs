@@ -134,8 +134,11 @@ static u64 dentry_ino(struct daxfs_host *host, struct dentry *dentry)
 					 .dentry = dentry });
 }
 
-/* Inode number of what is at @path, 0 if there is nothing */
-u64 host_ino_at(struct daxfs_host *host, char *path)
+/*
+ * Inode number of what is at @path, 0 if there is nothing. Sets @is_dir to whether
+ * it is a directory.
+ */
+u64 host_ino_at(struct daxfs_host *host, char *path, bool *is_dir)
 {
 	struct file *dir = open_parent(host, &path);
 	struct dentry *dentry;
@@ -149,6 +152,7 @@ u64 host_ino_at(struct daxfs_host *host, char *path)
 	if (!IS_ERR(dentry)) {
 		if (d_really_is_positive(dentry))
 			ino = dentry_ino(host, dentry);
+		*is_dir = d_is_dir(dentry);
 		dput(dentry);
 	}
 	fput(dir);
