@@ -1411,6 +1411,9 @@ static void flush_deleted(struct daxfs_info *info, struct flush *f)
 		if (daxfs_load32(&entry->nlink) &&
 		    !daxfs_entry_has_flag(entry, DAXFS_INODE_HARDLINK))
 			continue;
+		/* Stays until the file that has the name now replaces it */
+		if (child && (daxfs_load64(&entry->host_name) & 1))
+			continue;
 		note_error(info, f, entry, vacate(info, de));
 	}
 
