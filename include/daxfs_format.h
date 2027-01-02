@@ -24,9 +24,14 @@
 /*
  * A region is one tree and one page cache in front of a host directory:
  *
- *   [super][buckets][inodes][names][symlink targets]
- *   [cache sets][pins][fill bitmap][cache data]
+ *   [super]
+ *   tree:  [buckets][inodes][names][symlink targets]
+ *   cache: [sets][pins][fill bitmap][data]
+ *
+ * Inodes and names start on a cache line and fill whole ones, so that kernels
+ * that change different files do not compete for the same line.
  */
+#define DAXFS_CACHE_LINE	64
 
 /*
  * A participant is one mount of the region. Its id is never used twice, and
@@ -198,6 +203,7 @@ struct daxfs_inode_entry {
 	__le64 link;		/* Symlink: where the target is, from link_offset */
 	__le64 link_cap;	/* Room there, outlives the inode */
 	__le64 next_free;
+	__u8   reserved[24];
 };
 #define DAXFS_FLOCK_EX		(1ULL << 63)
 
@@ -210,8 +216,13 @@ struct daxfs_dirent_entry {
 	__le64 next_free;	/* On retired or free_name */
 	__le32 name_len;
 	char   name[DAXFS_NAME_MAX + 1];
-	__u8   reserved[4];
+	__u8   reserved[12];
 };
+
+_Static_assert(sizeof(struct daxfs_inode_entry) % DAXFS_CACHE_LINE == 0,
+	       "inodes fill whole cache lines");
+_Static_assert(sizeof(struct daxfs_dirent_entry) % DAXFS_CACHE_LINE == 0,
+	       "names fill whole cache lines");
 
 /* free_inode, free_name: a counter in the top half keeps a stale cmpxchg from succeeding */
 #define DAXFS_FREE_MASK		0xffffffffULL
