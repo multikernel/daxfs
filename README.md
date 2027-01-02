@@ -71,6 +71,10 @@ To reboot or to start over, unmount everything, which writes back all changes, a
 
 If the mount that does the disk I/O goes away, the others keep working on what is in memory. `fsync()` fails, and reading a page that is not cached waits. Any mount that can reach the directory takes over with `mount -o remount,export=DIR /mnt`.
 
+### When a Kernel Shuts Down
+
+It may still have the region mounted, for example as its root filesystem. It then gives up its place by itself, and the other kernels release what it had within a few seconds. What it has written stays in memory and is written back as usual.
+
 ### When a Kernel Crashes
 
 A kernel that stops responding shows up in the log of the others after 30 seconds. They do not act on it, as a kernel that is only slow would go on writing to files that it believes to have locked. Once you are sure that it has stopped, tell one of the others:

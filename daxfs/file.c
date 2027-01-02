@@ -378,6 +378,17 @@ bool daxfs_unmap_slot(struct daxfs_info *info, u64 slot)
 	return dropped;
 }
 
+/* No fault maps a page again once info->stopping is set */
+void daxfs_unmap_inode(struct inode *inode)
+{
+	struct daxfs_inode_info *di = DAXFS_I(inode);
+
+	mutex_lock(&di->map_lock);
+	unmap_mapping_range(inode->i_mapping, 0, 0, 0);
+	daxfs_drop_map_pins(inode);
+	mutex_unlock(&di->map_lock);
+}
+
 /* Returns 0 if map_pins has taken over the pin on @slot */
 static int add_map_pin(struct inode *inode, u64 pgoff, u64 slot, bool write)
 {
@@ -448,7 +459,7 @@ static vm_fault_t daxfs_fault(struct vm_fault *vmf)
 	slot = daxfs_cache_get(info, di->entry, vmf->pgoff,
 			       write ? DAXFS_GET_WRITE : 0);
 	if (slot < 0) {
-		if (slot == -EINTR)
+		if (slot == -EINTR || READ_ONCE(info->stopping))
 			ret = VM_FAULT_NOPAGE;	/* About to be killed */
 		else
 			ret = vmf_error(slot);
@@ -456,7 +467,10 @@ static vm_fault_t daxfs_fault(struct vm_fault *vmf)
 	}
 
 	mutex_lock(&di->map_lock);
-	if (add_map_pin(inode, vmf->pgoff, slot, write)) {
+	if (READ_ONCE(info->stopping)) {
+		daxfs_cache_put(info, slot, write);
+		ret = VM_FAULT_NOPAGE;
+	} else if (add_map_pin(inode, vmf->pgoff, slot, write)) {
 		daxfs_cache_put(info, slot, write);
 		ret = VM_FAULT_OOM;
 	} else {
@@ -466,6 +480,9 @@ static vm_fault_t daxfs_fault(struct vm_fault *vmf)
 out:
 	if (write)
 		sb_end_pagefault(inode->i_sb);
+	/* SIGBUS would kill init, and the kernel panics without it */
+	if (unlikely(READ_ONCE(info->stopping)) && ret == VM_FAULT_NOPAGE)
+		schedule_timeout_idle(HZ / 10);
 	return ret;
 }
 

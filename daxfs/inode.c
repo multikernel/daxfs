@@ -177,32 +177,55 @@ int daxfs_drop_inode(struct inode *inode)
 	       !daxfs_load32(&entry->nlink);
 }
 
+/* Returns the next inode that @want accepts, and drops the last one, @prev */
+static struct inode *next_inode(struct super_block *sb, struct inode *prev,
+				bool (*want)(struct inode *inode))
+{
+	struct inode *inode, *found = NULL;
+
+	spin_lock(&sb->s_inode_list_lock);
+	inode = prev ? prev : list_entry(&sb->s_inodes, struct inode, i_sb_list);
+	list_for_each_entry_continue(inode, &sb->s_inodes, i_sb_list) {
+		if (!(inode_state_read_once(inode) & I_NEW) &&
+		    DAXFS_I(inode)->entry && want(inode) && igrab(inode)) {
+			found = inode;
+			break;
+		}
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+	iput(prev);
+	cond_resched();
+	return found;
+}
+
+static bool inode_unlinked(struct inode *inode)
+{
+	return !daxfs_load32(&DAXFS_I(inode)->entry->nlink);
+}
+
 /*
  * A name that another kernel has deleted stays in the dcache here until
  * someone looks it up, and its inode takes up space all that time.
  */
 void daxfs_prune_unlinked(struct super_block *sb)
 {
-	struct inode *inode, *prev = NULL;
+	struct inode *inode = NULL;
 
-	spin_lock(&sb->s_inode_list_lock);
-	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
-		struct daxfs_inode_entry *entry = DAXFS_I(inode)->entry;
-
-		if ((inode_state_read_once(inode) & I_NEW) || !entry ||
-		    daxfs_load32(&entry->nlink) || !igrab(inode))
-			continue;
-		spin_unlock(&sb->s_inode_list_lock);
-
+	while ((inode = next_inode(sb, inode, inode_unlinked)))
 		d_prune_aliases(inode);
-		iput(prev);
-		prev = inode;
-		cond_resched();
+}
 
-		spin_lock(&sb->s_inode_list_lock);
-	}
-	spin_unlock(&sb->s_inode_list_lock);
-	iput(prev);
+static bool inode_mapped(struct inode *inode)
+{
+	return READ_ONCE(DAXFS_I(inode)->map_count);
+}
+
+void daxfs_unmap_all(struct super_block *sb)
+{
+	struct inode *inode = NULL;
+
+	while ((inode = next_inode(sb, inode, inode_mapped)))
+		daxfs_unmap_inode(inode);
 }
 
 /* Set the ATTR_MTIME and ATTR_CTIME given in @flags to the current time */
