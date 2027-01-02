@@ -17,6 +17,7 @@ modules.builtin.modinfo
 /tools/mkdaxfs
 /tools/daxfs-inspect
 /tests/mount_peer
+/tests/mount_copy
 /tests/test_mmap
 /tests/test_rename
 /tests/test_readdir

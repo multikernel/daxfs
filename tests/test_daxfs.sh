@@ -25,12 +25,17 @@ TEST_DIR=""
 SRC=""		# The host directory
 MNT=""		# Does the disk I/O
 PEER=""		# Another mount of the same region
+FLUSH_STEPS=/sys/module/daxfs/parameters/flush_steps
 
 cleanup() {
+    local m
+
     cd /
     exec 3>&- 4>&-
-    umount "$PEER" 2>/dev/null
-    umount "$MNT" 2>/dev/null
+    [ -e "$FLUSH_STEPS" ] && echo -1 > "$FLUSH_STEPS"
+    for m in "$TEST_DIR/copy" "$TEST_DIR/disk2" "$PEER" "$MNT" "$TEST_DIR/disk"; do
+        umount "$m" 2>/dev/null
+    done
     [ -n "$TEST_DIR" ] && rm -rf "$TEST_DIR"
     [ "$MODULE_LOADED_BY_US" = 1 ] && rmmod daxfs 2>/dev/null
 }
@@ -539,6 +544,68 @@ t_recover() {
     umount "$TEST_DIR/new" && return $ret
 }
 
+# What a flush has to do in many steps
+change_everything() {
+    echo new > replaced.tmp && mv replaced.tmp replaced &&
+        mv moved dir/moved && mv log.2 log.3 && mv log.1 log.2 &&
+        echo "log new" > log.1 && mv a t && mv b a && mv t b &&
+        rm gone && rm -r olddir && rm file && mkdir file && echo z > file/z &&
+        mkdir -p new/newer && echo deep > new/newer/f && ln -s replaced link &&
+        echo more >> big && cp big big2 && rm hard1
+}
+
+# Usage: recover_copy DISK_IMAGE DISK MOUNTPOINT
+#
+# Recover from what a crash would leave now: the region, and what the host
+# filesystem has sent to the disk
+recover_copy() {
+    local image=$1 disk=$2 copy=$3 ret=0
+
+    cp "$image" "$image.copy" && mount -o loop "$image.copy" "$disk" || return 1
+    "$SCRIPT_DIR/mount_copy" "$HEAP_DEV" "$MNT" "$copy" recover || return 1
+    # Names may change before someone takes over the disk I/O
+    mv "$copy/log.3" "$copy/later" &&
+        mount -o "remount,export=$disk/src" "$copy" &&
+        sync -f "$copy" && mv "$copy/later" "$copy/log.3" &&
+        diff -r --no-dereference --exclude=.daxfs "$MNT" "$copy" &&
+        MNT=$copy SRC=$disk/src host_matches || ret=1
+    umount "$copy" || return 1
+    [ ! -e "$disk/src/.daxfs" ] || { ls -l "$disk/src/.daxfs"; ret=1; }
+    umount "$disk" && return $ret
+}
+
+t_crash_in_flush() {
+    local disk="$TEST_DIR/disk" syncer step=0 ret=0
+
+    unmount_all && mkdir -p "$disk" "$TEST_DIR/disk2" "$TEST_DIR/copy" &&
+        truncate -s 32M "$disk.img" && mkfs.ext4 -q -F "$disk.img" &&
+        mount -o loop,commit=600 "$disk.img" "$disk" &&
+        mkdir -p "$disk/src/dir" "$disk/src/olddir/sub" || return 1
+    (cd "$disk/src" && for i in replaced moved log.1 log.2 log.3 a b gone file \
+        olddir/x olddir/sub/y hard1; do echo "old $i" > "$i" || exit 1; done &&
+        ln hard1 hard2 && head -c 300000 /dev/urandom > big) &&
+        sync -f "$disk" && mount_region "$disk/src" -s 32M -i 4000 &&
+        sync -f "$MNT" && exec 3< "$MNT/replaced" || return 1
+
+    echo 1 > "$FLUSH_STEPS"
+    (cd "$MNT" && change_everything) || ret=1
+    sync -f "$MNT" &
+    syncer=$!
+    while [ $ret = 0 ] && kill -0 $syncer 2>/dev/null; do
+        [ "$(< "$FLUSH_STEPS")" = 0 ] || { sleep 0.005; continue; }
+        step=$((step + 1))
+        recover_copy "$disk.img" "$TEST_DIR/disk2" "$TEST_DIR/copy" ||
+            { echo "after step $step"; ret=1; }
+        echo 1 > "$FLUSH_STEPS"
+    done
+    echo -1 > "$FLUSH_STEPS"
+    wait $syncer || ret=1
+    exec 3<&-
+    echo "$step steps"
+    [ $ret = 0 ] && [ $step -gt 20 ] && SRC=$disk/src host_matches || ret=1
+    unmount_all && umount "$disk" && return $ret
+}
+
 main() {
     [ "$1" = -v ] && VERBOSE=1
     trap cleanup EXIT
@@ -611,6 +678,11 @@ main() {
     check "mkdaxfs copes with odd directories" t_mkdaxfs
     check "A file is found after a million names came and went" t_large_dir
     check "Corrupt regions" t_corrupt
+    if [ -e "$FLUSH_STEPS" ]; then
+        check "A crash at any step of a flush loses nothing" t_crash_in_flush
+    else
+        echo "SKIP: Crashes, which need a module from 'make CRASH_TEST=1'"
+    fi
     check "Unmount" unmount_all
 
     echo

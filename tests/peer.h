@@ -4,6 +4,7 @@
 #define _TESTS_PEER_H
 
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,31 @@ static void die(const char *what)
 {
 	perror(what);
 	exit(2);
+}
+
+struct dma_heap_allocation_data {
+	uint64_t len;
+	uint32_t fd;
+	uint32_t fd_flags;
+	uint64_t heap_flags;
+};
+#define DMA_HEAP_IOC_MAGIC	'H'
+#define DMA_HEAP_IOCTL_ALLOC	_IOWR(DMA_HEAP_IOC_MAGIC, 0x0, \
+				      struct dma_heap_allocation_data)
+
+/* Returns a dma-buf of @size bytes */
+static inline int heap_alloc(const char *heap, size_t size)
+{
+	struct dma_heap_allocation_data alloc = {
+		.len = size,
+		.fd_flags = O_RDWR | O_CLOEXEC,
+	};
+	int fd = open(heap, O_RDWR);
+
+	if (fd < 0 || ioctl(fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0)
+		die(heap);
+	close(fd);
+	return alloc.fd;
 }
 
 /* Each option is "name" or "name=value". Takes over @dmabuf. */

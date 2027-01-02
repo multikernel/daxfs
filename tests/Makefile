@@ -3,7 +3,7 @@
 CC ?= gcc
 CFLAGS ?= -Wall -Wextra -O2 -g
 
-TESTS = mount_peer test_mmap test_rename test_readdir test_large_dir \
+TESTS = mount_peer mount_copy test_mmap test_rename test_readdir test_large_dir \
 	test_short_write test_corrupt test_splice test_revalidate test_peers \
 	test_evict
 
