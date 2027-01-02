@@ -456,6 +456,27 @@ t_large_dir() {
         "$SCRIPT_DIR/test_large_dir" "$MNT"
 }
 
+# What a path of the region must not lead to, even to the right file
+t_host_paths() {
+    local ret=0
+
+    make_source && mount_region "$SRC" || return 1
+    mv "$SRC/hello.txt" "$SRC/moved" && mkfifo "$SRC/hello.txt" || return 1
+    fails_with "error" timeout 10 cat "$MNT/hello.txt" ||
+        { echo "opened a FIFO"; ret=1; }
+
+    mount --bind "$SRC/subdir/deep" "$SRC/subdir/deep" || return 1
+    fails_with "error" timeout 10 cat "$MNT/subdir/deep/file" ||
+        { echo "followed a mount"; ret=1; }
+    umount "$SRC/subdir/deep" || return 1
+
+    mv "$SRC/subdir" "$SRC/moved_dir" && ln -s moved_dir "$SRC/subdir" ||
+        return 1
+    fails_with "error" timeout 10 cat "$MNT/subdir/nested.txt" ||
+        { echo "followed a symlink"; ret=1; }
+    unmount_all && return $ret
+}
+
 t_corrupt() {
     unmount_all && timeout 60 "$SCRIPT_DIR/test_corrupt" "$HEAP_DEV" "$MNT"
 }
@@ -694,6 +715,8 @@ main() {
     check "mkdaxfs copes with odd directories" t_mkdaxfs
     check "A file is found after a million names came and went" t_large_dir
     check "Corrupt regions" t_corrupt
+    check "Mounts, symlinks and special files on the host are not followed" \
+        t_host_paths
     if [ -e "$FLUSH_STEPS" ]; then
         check "A crash at any step of a flush loses nothing" t_crash_in_flush
     else

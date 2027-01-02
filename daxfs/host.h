@@ -36,8 +36,8 @@ struct daxfs_host {
 };
 
 /* host_vfs.c */
-struct file *host_open(struct daxfs_host *host, const char *path,
-		       int flags, umode_t mode);
+struct file *host_open(struct daxfs_host *host, const char *path, int flags);
+struct file *host_create(struct daxfs_host *host, char *path);
 u64 host_ino(const struct path *path);
 u64 host_ino_at(struct daxfs_host *host, char *path, bool *is_dir);
 int host_make(struct daxfs_host *host, char *path, const char *target,

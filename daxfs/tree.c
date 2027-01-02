@@ -43,6 +43,21 @@ struct daxfs_dirent_entry *daxfs_tree_name(struct daxfs_info *info, u64 nr)
 	return de;
 }
 
+/*
+ * Copy a name to @name, which has room for DAXFS_NAME_MAX bytes. Returns its
+ * length, or 0 if it is not valid. This checks the copy, as a kernel that went
+ * wrong can change the entry at any time.
+ */
+u32 daxfs_tree_copy_name(const struct daxfs_dirent_entry *de, char *name)
+{
+	u32 len = daxfs_load32(&de->name_len);
+
+	if (len > DAXFS_NAME_MAX)
+		return 0;
+	memcpy(name, de->name, len);
+	return name_valid(name, len) ? len : 0;
+}
+
 static __le64 *hash_head(struct daxfs_info *info, u64 hash)
 {
 	return &info->buckets[hash & info->bucket_mask].head;
@@ -522,8 +537,10 @@ static __le64 *retire_names(struct daxfs_info *info,
 			    struct daxfs_inode_entry *dir, __le64 *tail)
 {
 	__le64 *link = &dir->children;
+	char name[DAXFS_NAME_MAX];
 	u64 ref, last = U64_MAX;
 	unsigned int count = 0;
+	u32 len;
 
 	if (daxfs_lock(info, &dir->lock))
 		return tail;
@@ -534,10 +551,12 @@ static __le64 *retire_names(struct daxfs_info *info,
 		if (!de)
 			break;
 		if (name_deleted(de)) {
+			len = daxfs_tree_copy_name(de, name);
+			if (!len)
+				break;
 			hash_remove(info,
 				    daxfs_name_hash(le64_to_cpu(de->parent_ino),
-						    de->name,
-						    le32_to_cpu(de->name_len)),
+						    name, len),
 				    de);
 			daxfs_publish64(link, daxfs_load64(&de->dir_next));
 			/*

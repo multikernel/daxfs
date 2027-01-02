@@ -180,17 +180,19 @@ static void check_names(struct daxfs_info *info, struct host_files *all)
 	u64 nr = 0;
 	struct daxfs_inode_entry *parent;
 	struct daxfs_dirent_entry *de;
+	char name[DAXFS_NAME_MAX];
 
 	while ((de = daxfs_tree_next_name(info, &nr))) {
-		u32 len = le32_to_cpu(de->name_len);
+		u32 len = daxfs_tree_copy_name(de, name);
 		u64 ino = 0, child;
 		struct host_file *file;
 		char *path;
 		bool dir;
 
 		/* One that is not may have the path of another that is */
-		if (daxfs_tree_lookup(info, le64_to_cpu(de->parent_ino),
-				      de->name, len, &child) != de)
+		if (!len ||
+		    daxfs_tree_lookup(info, le64_to_cpu(de->parent_ino),
+				      name, len, &child) != de)
 			continue;
 		parent = daxfs_tree_inode(info, le64_to_cpu(de->parent_ino));
 		path = parent ? host_path(info, parent, nr, info->host->path) :
